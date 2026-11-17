@@ -1,0 +1,11 @@
+# Xcode
+*.xcodeproj/
+xcuserdata/
+DerivedData/
+build/
+.build/
+*.xcworkspace/
+!*.xcworkspace/contents.xcworkspacedata
+.swiftpm/
+.DS_Store
+node_modules/

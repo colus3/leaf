@@ -1,0 +1,238 @@
+// Leaf 렌더러: window.LEAF.source (markdown 또는 코드)를 #leaf-doc 에 렌더링한다.
+(function () {
+  'use strict';
+
+  const LEAF = window.LEAF || { mode: 'markdown', source: '' };
+  const root = document.getElementById('leaf-doc');
+
+  function escapeHTML(text) {
+    return String(text)
+      .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+  }
+
+  // 헤딩 id 규칙. [[문서#헤딩]] 링크도 같은 함수로 만들기 때문에 서로 맞물린다.
+  function slugify(text) {
+    return String(text).trim().toLowerCase()
+      .replace(/\s+/g, '-')
+      .replace(/[^\p{L}\p{N}\-_]/gu, '');
+  }
+
+  function splitOnce(text, sep) {
+    const i = text.indexOf(sep);
+    return i < 0 ? [text, ''] : [text.slice(0, i), text.slice(i + 1)];
+  }
+
+  // ---------------------------------------------------------------- [[위키링크]]
+
+  const IMAGE_RE = /\.(png|jpe?g|gif|webp|svg|avif|heic|bmp)$/i;
+
+  function wikilinkPlugin(md) {
+    md.inline.ruler.before('link', 'wikilink', function (state, silent) {
+      const src = state.src;
+      let pos = state.pos;
+      let embed = false;
+      if (src.charCodeAt(pos) === 0x21 /* ! */) { embed = true; pos++; }
+      if (src.charCodeAt(pos) !== 0x5B || src.charCodeAt(pos + 1) !== 0x5B) return false;
+      const end = src.indexOf(']]', pos + 2);
+      if (end < 0) return false;
+      const inner = src.slice(pos + 2, end);
+      if (!inner.trim() || inner.includes('\n') || inner.includes('[')) return false;
+
+      if (!silent) {
+        const [target, alias] = splitOnce(inner, '|');
+        const [rawPage, heading] = splitOnce(target, '#');
+        const page = rawPage.trim();
+        const anchor = heading ? '#' + encodeURIComponent(slugify(heading)) : '';
+
+        if (embed && IMAGE_RE.test(page)) {
+          const width = /^\d+$/.test(alias.trim()) ? ` width="${alias.trim()}"` : '';
+          const token = state.push('html_inline', '', 0);
+          token.content = `<img src="leaf://wikilink/${encodeURIComponent(page)}" alt="${escapeHTML(page)}"${width}>`;
+        } else {
+          const href = page ? 'leaf://wikilink/' + encodeURIComponent(page) + anchor : anchor;
+          const label = alias.trim() || (heading ? (page ? `${page} › ${heading}` : heading) : page);
+          const open = state.push('link_open', 'a', 1);
+          open.attrs = [['href', href], ['class', 'wikilink']];
+          const text = state.push('text', '', 0);
+          text.content = label;
+          state.push('link_close', 'a', -1);
+        }
+      }
+      state.pos = end + 2;
+      return true;
+    });
+  }
+
+  // ---------------------------------------------------------------- frontmatter
+
+  function splitFrontmatter(source) {
+    const m = /^---\r?\n([\s\S]*?)\r?\n---[ \t]*(\r?\n|$)/.exec(source);
+    return m ? { frontmatter: m[1], body: source.slice(m[0].length) } : { frontmatter: null, body: source };
+  }
+
+  // YAML 전체를 해석하진 않고, LLM 문서에 흔한 "키: 값" / "- 목록" 형태만 표로 보여준다.
+  function renderFrontmatter(yaml) {
+    const rows = [];
+    let current = null;
+    for (const line of yaml.split(/\r?\n/)) {
+      const kv = /^([^\s#:][^:]*):\s*(.*)$/.exec(line);
+      const item = /^\s+-\s+(.*)$/.exec(line);
+      if (kv) {
+        current = { key: kv[1].trim(), values: [] };
+        const value = kv[2].trim();
+        if (value) {
+          const list = /^\[(.*)\]$/.exec(value);
+          current.values = list
+            ? (list[1].match(/"[^"]*"|'[^']*'|[^,]+/g) || []).map(v => v.trim()).filter(Boolean)
+            : [value];
+        }
+        rows.push(current);
+      } else if (item && current) {
+        current.values.push(item[1].trim());
+      }
+    }
+    if (!rows.length) return `<pre class="leaf-frontmatter-raw">${escapeHTML(yaml)}</pre>`;
+
+    const unquote = v => v.replace(/^(['"])(.*)\1$/, '$2');
+    const body = rows.map(({ key, values }) => {
+      const isTags = /^(tags?|aliases|categories)$/i.test(key);
+      const cells = values.map(v => isTags
+        ? `<span class="leaf-tag">${escapeHTML(unquote(v))}</span>`
+        : escapeHTML(unquote(v))).join(isTags ? ' ' : ', ');
+      return `<tr><th>${escapeHTML(key)}</th><td>${cells}</td></tr>`;
+    }).join('');
+    return `<table class="leaf-frontmatter">${body}</table>`;
+  }
+
+  // ---------------------------------------------------------------- callout (> [!note])
+
+  const CALLOUT_COLORS = {
+    note: 'blue', info: 'blue', todo: 'blue',
+    abstract: 'cyan', summary: 'cyan', tldr: 'cyan', tip: 'cyan', hint: 'cyan', important: 'purple',
+    success: 'green', check: 'green', done: 'green',
+    question: 'yellow', help: 'yellow', faq: 'yellow',
+    warning: 'orange', caution: 'orange', attention: 'orange',
+    failure: 'red', fail: 'red', missing: 'red', danger: 'red', error: 'red', bug: 'red',
+    example: 'purple', quote: 'gray', cite: 'gray',
+  };
+
+  function renderCallouts(container) {
+    container.querySelectorAll('blockquote').forEach(bq => {
+      const p = bq.firstElementChild;
+      if (!p || p.tagName !== 'P') return;
+      const m = /^\[!([A-Za-z-]+)\]([+-]?)[ \t]*([^\n]*)\n?/.exec(p.innerHTML);
+      if (!m) return;
+
+      const type = m[1].toLowerCase();
+      const fold = m[2];
+      p.innerHTML = p.innerHTML.slice(m[0].length);
+      if (!p.innerHTML.trim()) p.remove();
+
+      const box = document.createElement(fold ? 'details' : 'div');
+      box.className = `callout callout-${CALLOUT_COLORS[type] || 'blue'}`;
+      box.dataset.callout = type;
+      if (fold === '+') box.open = true;
+
+      const title = document.createElement(fold ? 'summary' : 'div');
+      title.className = 'callout-title';
+      title.innerHTML = m[3] || type.charAt(0).toUpperCase() + type.slice(1);
+
+      const body = document.createElement('div');
+      body.className = 'callout-body';
+      while (bq.firstChild) body.appendChild(bq.firstChild);
+
+      box.append(title, body);
+      bq.replaceWith(box);
+    });
+  }
+
+  // ---------------------------------------------------------------- 후처리
+
+  function assignHeadingIds(container) {
+    const seen = new Map();
+    container.querySelectorAll('h1, h2, h3, h4, h5, h6').forEach(h => {
+      if (h.id) return;
+      const base = slugify(h.textContent) || 'section';
+      const n = seen.get(base) || 0;
+      seen.set(base, n + 1);
+      h.id = n ? `${base}-${n}` : base;
+    });
+  }
+
+  function renderMermaid(container) {
+    const nodes = container.querySelectorAll('pre.mermaid');
+    if (!nodes.length) return;
+    // mermaid는 3MB 이상이라 필요한 문서에서만 불러온다.
+    const script = document.createElement('script');
+    script.src = 'leaf://app/vendor/mermaid.min.js';
+    script.onload = () => {
+      const dark = window.matchMedia('(prefers-color-scheme: dark)').matches;
+      window.mermaid.initialize({ startOnLoad: false, theme: dark ? 'dark' : 'default', securityLevel: 'strict' });
+      window.mermaid.run({ nodes });
+    };
+    document.head.appendChild(script);
+  }
+
+  function scrollToHash() {
+    if (!location.hash) return;
+    const id = decodeURIComponent(location.hash.slice(1));
+    const target = document.getElementById(id) || document.getElementById(slugify(id));
+    if (target) target.scrollIntoView();
+  }
+
+  function highlight(code, lang) {
+    if (window.hljs && lang && hljs.getLanguage(lang)) {
+      try { return hljs.highlight(code, { language: lang, ignoreIllegals: true }).value; } catch (_) {}
+    }
+    return '';
+  }
+
+  // ---------------------------------------------------------------- 렌더링
+
+  function renderMarkdown(source) {
+    const md = window.markdownit({ html: true, linkify: true, typographer: false, highlight });
+    md.use(wikilinkPlugin);
+    if (window.markdownitFootnote) md.use(window.markdownitFootnote);
+    if (window.markdownitTaskLists) md.use(window.markdownitTaskLists, { enabled: false });
+    if (window.texmath && window.katex) {
+      md.use(window.texmath, {
+        engine: window.katex,
+        delimiters: ['dollars', 'brackets'],
+        katexOptions: { throwOnError: false },
+      });
+    }
+
+    const defaultFence = md.renderer.rules.fence;
+    md.renderer.rules.fence = function (tokens, idx, options, env, self) {
+      const lang = tokens[idx].info.trim().split(/\s+/)[0];
+      if (lang === 'mermaid') return `<pre class="mermaid">${escapeHTML(tokens[idx].content)}</pre>`;
+      return defaultFence(tokens, idx, options, env, self);
+    };
+
+    const { frontmatter, body } = splitFrontmatter(source);
+    root.innerHTML = (frontmatter ? renderFrontmatter(frontmatter) : '') + md.render(body);
+    root.querySelectorAll('pre > code').forEach(code => code.classList.add('hljs'));
+
+    renderCallouts(root);
+    assignHeadingIds(root);
+    renderMermaid(root);
+  }
+
+  function renderCode(source, lang) {
+    const highlighted = highlight(source, lang) || escapeHTML(source);
+    root.classList.add('leaf-code');
+    root.innerHTML = `<pre><code class="hljs">${highlighted}</code></pre>`;
+  }
+
+  try {
+    if (LEAF.mode === 'code') renderCode(LEAF.source, LEAF.language);
+    else renderMarkdown(LEAF.source);
+  } catch (error) {
+    root.innerHTML = `<div class="callout callout-red"><div class="callout-title">렌더링 오류</div>` +
+      `<div class="callout-body"><pre>${escapeHTML(error && error.stack || error)}</pre></div></div>` +
+      `<pre>${escapeHTML(LEAF.source)}</pre>`;
+  }
+  scrollToHash();
+  window.addEventListener('hashchange', scrollToHash);
+})();

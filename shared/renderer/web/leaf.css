@@ -1,0 +1,101 @@
+/* Leaf 문서 스타일. 읽기에 집중한 타이포그래피, 라이트/다크 자동 전환. */
+:root {
+  --bg: #fbfaf6;
+  --fg: #22261f;
+  --muted: #6b7266;
+  --border: #e3e1d8;
+  --surface: #f1efe7;
+  --accent: #2f7d4a;
+  --accent-soft: rgba(47, 125, 74, 0.12);
+  --code-bg: #f3f1ea;
+  --blue: #3b82c4; --cyan: #1a9aa0; --green: #2f9a55; --yellow: #c79a12;
+  --orange: #d9772b; --red: #d0473f; --purple: #8a5cc7; --gray: #8a8f86;
+  color-scheme: light dark;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #1a1c19;
+    --fg: #e4e6df;
+    --muted: #9aa195;
+    --border: #33372f;
+    --surface: #23261f;
+    --accent: #6cc68b;
+    --accent-soft: rgba(108, 198, 139, 0.14);
+    --code-bg: #22251f;
+  }
+}
+
+* { box-sizing: border-box; }
+html { -webkit-text-size-adjust: 100%; }
+body {
+  margin: 0;
+  background: var(--bg);
+  color: var(--fg);
+  font: 17px/1.7 -apple-system, BlinkMacSystemFont, "Apple SD Gothic Neo", "Helvetica Neue", sans-serif;
+  word-break: keep-all;
+  overflow-wrap: anywhere;
+}
+.leaf-doc { max-width: 780px; margin: 0 auto; padding: 40px 28px 120px; }
+@media (max-width: 600px) { .leaf-doc { padding: 20px 16px 80px; } body { font-size: 16px; } }
+
+h1, h2, h3, h4, h5, h6 { line-height: 1.3; margin: 1.8em 0 0.6em; font-weight: 650; scroll-margin-top: 16px; }
+h1 { font-size: 2em; margin-top: 0.4em; }
+h2 { font-size: 1.5em; padding-bottom: 0.25em; border-bottom: 1px solid var(--border); }
+h3 { font-size: 1.25em; }
+h4 { font-size: 1.05em; }
+h5, h6 { font-size: 0.95em; color: var(--muted); }
+p, ul, ol, table, pre, blockquote, .callout { margin: 0 0 1em; }
+
+a { color: var(--accent); text-decoration: none; }
+a:hover { text-decoration: underline; }
+a.wikilink { background: var(--accent-soft); border-radius: 4px; padding: 0 3px; }
+
+img, video { max-width: 100%; height: auto; border-radius: 6px; }
+hr { border: none; border-top: 1px solid var(--border); margin: 2em 0; }
+ul, ol { padding-left: 1.6em; }
+li + li { margin-top: 0.2em; }
+li > ul, li > ol { margin: 0.2em 0 0; }
+.task-list-item { list-style: none; }
+.task-list-item input { margin: 0 0.5em 0 -1.4em; vertical-align: middle; }
+
+blockquote { margin-left: 0; padding: 0.2em 1em; color: var(--muted); border-left: 3px solid var(--border); }
+
+code { font: 0.88em/1.5 ui-monospace, "SF Mono", Menlo, monospace; background: var(--code-bg); padding: 0.15em 0.35em; border-radius: 4px; }
+pre { background: var(--code-bg); padding: 14px 16px; border-radius: 8px; overflow-x: auto; }
+pre code, pre code.hljs { background: none; padding: 0; font-size: 0.85em; }
+pre.mermaid { background: none; text-align: center; }
+
+table { border-collapse: collapse; display: block; overflow-x: auto; max-width: 100%; }
+th, td { border: 1px solid var(--border); padding: 6px 12px; text-align: left; vertical-align: top; }
+th { background: var(--surface); font-weight: 600; }
+
+/* frontmatter 속성 표 */
+table.leaf-frontmatter { font-size: 0.85em; margin-bottom: 2em; border: none; }
+table.leaf-frontmatter th, table.leaf-frontmatter td { border: none; background: none; padding: 2px 16px 2px 0; }
+table.leaf-frontmatter th { color: var(--muted); font-weight: 500; white-space: nowrap; }
+.leaf-tag { display: inline-block; background: var(--accent-soft); color: var(--accent); border-radius: 10px; padding: 0 8px; margin: 1px 0; }
+.leaf-frontmatter-raw { font-size: 0.8em; color: var(--muted); }
+
+/* callout: > [!note] 제목 */
+.callout { --c: var(--blue); border-left: 3px solid var(--c); background: color-mix(in srgb, var(--c) 9%, transparent); border-radius: 6px; padding: 10px 14px; }
+.callout-title { font-weight: 650; color: var(--c); }
+summary.callout-title { cursor: pointer; }
+.callout-body > :last-child { margin-bottom: 0; }
+.callout-body > :first-child { margin-top: 0.4em; }
+.callout-blue { --c: var(--blue); } .callout-cyan { --c: var(--cyan); } .callout-green { --c: var(--green); }
+.callout-yellow { --c: var(--yellow); } .callout-orange { --c: var(--orange); } .callout-red { --c: var(--red); }
+.callout-purple { --c: var(--purple); } .callout-gray { --c: var(--gray); }
+
+/* 각주 */
+.footnotes { font-size: 0.88em; color: var(--muted); }
+.footnotes-sep { margin-top: 3em; }
+
+/* 수식 */
+.katex-display { overflow-x: auto; overflow-y: hidden; padding: 4px 0; }
+eq { display: inline; }
+section.eqno { display: flex; align-items: center; }
+section.eqno > eqn { flex: 1; }
+
+/* 코드 파일 보기 */
+.leaf-code { max-width: none; padding: 16px; }
+.leaf-code pre { margin: 0; min-height: calc(100vh - 32px); }

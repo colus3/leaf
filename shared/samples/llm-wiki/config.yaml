@@ -1,0 +1,4 @@
+name: llm-wiki
+model: claude
+paths:
+  - wiki

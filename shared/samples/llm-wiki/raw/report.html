@@ -1,0 +1,14 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><title>LLM 리포트</title>
+<style>
+body{font-family:-apple-system,sans-serif;margin:40px;background:#0f172a;color:#e2e8f0}
+.card{background:#1e293b;border-radius:12px;padding:20px;margin:12px 0}
+button{background:#22c55e;border:0;color:#fff;padding:8px 16px;border-radius:8px;font-size:15px}
+</style></head>
+<body>
+<h1>HTML 리포트</h1>
+<div class="card">LLM이 생성한 독립 HTML 문서입니다. 스크립트도 동작합니다.</div>
+<div class="card"><button id="b">클릭</button> <span id="n">0</span></div>
+<div class="card"><a href="../wiki/index.md">위키로 돌아가기</a> · <a href="https://example.com">외부 링크</a></div>
+<script>let n=0;document.getElementById('b').onclick=()=>document.getElementById('n').textContent=++n;</script>
+</body></html>
