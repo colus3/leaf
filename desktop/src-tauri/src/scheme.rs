@@ -1,0 +1,218 @@
+//! `leaf://` 커스텀 스킴 처리 (렌더러 계약, CLAUDE.md 참고).
+//!
+//! Tauri의 커스텀 스킴은 Windows(WebView2)에서 `http://leaf.localhost/…`가 되어 host를 쓸 수 없다.
+//! 그래서 계약의 host(app, vault, wikilink)를 경로 prefix로 옮겨 라우팅한다.
+//!
+//! - `<origin>/app/<경로>`      번들된 shared/renderer/web 파일
+//! - `<origin>/vault/<상대경로>`  볼트 파일 (md·텍스트는 HTML 껍데기, `?raw`면 원본)
+//! - `<origin>/wikilink/<이름>`   이름으로 파일을 찾아 원본을 제공 (이미지 임베드 등)
+//!
+//! `<origin>`은 macOS에서 `leaf://localhost`, Windows에서 `http://leaf.localhost`다.
+//! iOS 구현과의 호환을 위해 `leaf://app/…`처럼 host가 계약 이름인 요청도 받아 준다.
+
+use crate::vault::VaultState;
+use percent_encoding::percent_decode_str;
+use std::path::{Path, PathBuf};
+use tauri::http::{header, Request, Response, StatusCode};
+use tauri::{AppHandle, Manager, Runtime, UriSchemeContext};
+
+/// 문서 안에서 링크 클릭을 부모(앱 UI)로 넘기는 스크립트. 껍데기와 HTML 문서에 주입한다.
+const BRIDGE_JS: &str = include_str!("bridge.js");
+
+pub fn handle<R: Runtime>(ctx: UriSchemeContext<'_, R>, req: Request<Vec<u8>>) -> Response<Vec<u8>> {
+    let app = ctx.app_handle();
+    let uri = req.uri();
+    let host = uri.host().unwrap_or("");
+    let path = percent_decode_str(uri.path()).decode_utf8_lossy().into_owned();
+    let query = uri.query().unwrap_or("");
+
+    // origin: 껍데기 안에서 만드는 URL(leaf.css 등)이 같은 출처를 가리키게 한다.
+    let origin = match uri.scheme_str() {
+        Some(s) => format!("{s}://{}", uri.authority().map(|a| a.as_str()).unwrap_or("localhost")),
+        None => "leaf://localhost".to_string(),
+    };
+
+    // host가 계약 이름이면 prefix로 바꿔서 같은 경로로 처리한다.
+    let route = match host {
+        "app" | "vault" | "wikilink" => format!("/{host}{path}"),
+        _ => path,
+    };
+    let route = route.as_str();
+
+    if route == "/__bridge.js" {
+        return ok(BRIDGE_JS.as_bytes().to_vec(), "text/javascript; charset=utf-8");
+    }
+    if let Some(rest) = route.strip_prefix("/app/") {
+        return serve_app(app, rest);
+    }
+    let state = app.state::<VaultState>();
+    if let Some(rest) = route.strip_prefix("/vault/") {
+        let Some(file) = state.abs_path(rest) else { return not_found(route) };
+        let raw = query.split('&').any(|q| q == "raw");
+        return if raw { serve_raw(&file) } else { serve_document(&file, &origin) };
+    }
+    if let Some(rest) = route.strip_prefix("/wikilink/") {
+        let Some(rel) = state.resolve_wikilink(rest) else { return not_found(route) };
+        let Some(file) = state.abs_path(&rel) else { return not_found(route) };
+        return serve_raw(&file);
+    }
+    not_found(route)
+}
+
+fn web_root<R: Runtime>(app: &AppHandle<R>) -> Option<PathBuf> {
+    // 개발 빌드는 저장소의 원본을 바로 읽어서 렌더러 수정이 재빌드 없이 반영되게 한다.
+    if cfg!(debug_assertions) {
+        return Some(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../shared/renderer/web"));
+    }
+    app.path().resource_dir().ok().map(|d| d.join("web"))
+}
+
+fn serve_app<R: Runtime>(app: &AppHandle<R>, rest: &str) -> Response<Vec<u8>> {
+    let Some(root) = web_root(app) else { return not_found(rest) };
+    let Ok(root) = root.canonicalize() else { return not_found(rest) };
+    let Ok(file) = root.join(rest).canonicalize() else { return not_found(rest) };
+    if !file.starts_with(&root) {
+        return not_found(rest);
+    }
+    serve_raw(&file)
+}
+
+enum Kind {
+    Markdown,
+    Code(Option<String>),
+    Html,
+    Other,
+}
+
+fn kind_of(file: &Path) -> Kind {
+    let ext = file.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
+    match ext.as_str() {
+        "md" | "markdown" => Kind::Markdown,
+        "html" | "htm" | "xhtml" => Kind::Html,
+        "txt" | "log" => Kind::Code(None),
+        "json" | "yaml" | "yml" | "toml" | "xml" | "csv" | "js" | "mjs" | "ts" | "tsx" | "jsx" | "css" | "py"
+        | "rs" | "go" | "java" | "kt" | "swift" | "c" | "h" | "cpp" | "sh" | "sql" | "rb" => {
+            let lang = match ext.as_str() {
+                "yml" => "yaml",
+                "mjs" => "javascript",
+                "sh" => "bash",
+                other => other,
+            };
+            Kind::Code(Some(lang.to_string()))
+        }
+        _ => Kind::Other,
+    }
+}
+
+/// md·텍스트는 렌더링 껍데기로 감싸고, HTML은 브리지만 주입해서, 나머지는 그대로 보낸다.
+fn serve_document(file: &Path, origin: &str) -> Response<Vec<u8>> {
+    match kind_of(file) {
+        Kind::Markdown => shell(file, origin, "markdown", None),
+        Kind::Code(lang) => shell(file, origin, "code", lang),
+        Kind::Html => match std::fs::read(file) {
+            Ok(bytes) => {
+                let html = String::from_utf8_lossy(&bytes).into_owned();
+                ok(inject_bridge(&html, origin).into_bytes(), "text/html; charset=utf-8")
+            }
+            Err(_) => not_found(&file.to_string_lossy()),
+        },
+        Kind::Other => serve_raw(file),
+    }
+}
+
+fn shell(file: &Path, origin: &str, mode: &str, language: Option<String>) -> Response<Vec<u8>> {
+    let Ok(bytes) = std::fs::read(file) else { return not_found(&file.to_string_lossy()) };
+    let source = String::from_utf8_lossy(&bytes).into_owned();
+    let leaf = serde_json::json!({
+        "mode": mode,
+        "source": source,
+        "language": language,
+        // 경로 prefix 라우팅에 맞춘 URL 접두어 (leaf.js가 읽는다)
+        "appBase": format!("{origin}/app/"),
+        "wikilinkBase": format!("{origin}/wikilink/"),
+    });
+    // 문서 안의 </script>가 태그를 닫지 못하게 "<"를 이스케이프한다.
+    let json = leaf.to_string().replace('<', "\\u003c");
+    let title = file.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let app = format!("{origin}/app");
+    let html = format!(
+        r#"<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>{title}</title>
+<link rel="stylesheet" href="{app}/vendor/katex/katex.min.css">
+<link rel="stylesheet" href="{app}/vendor/hljs/github.css" media="(prefers-color-scheme: light)">
+<link rel="stylesheet" href="{app}/vendor/hljs/github-dark.css" media="(prefers-color-scheme: dark)">
+<link rel="stylesheet" href="{app}/leaf.css">
+</head>
+<body>
+<article id="leaf-doc" class="leaf-doc"></article>
+<script>window.LEAF = {json};</script>
+<script src="{app}/vendor/markdown-it.min.js"></script>
+<script src="{app}/vendor/markdown-it-footnote.min.js"></script>
+<script src="{app}/vendor/markdown-it-task-lists.min.js"></script>
+<script src="{app}/vendor/katex/katex.min.js"></script>
+<script src="{app}/vendor/texmath.js"></script>
+<script src="{app}/vendor/hljs/highlight.min.js"></script>
+<script src="{app}/leaf.js"></script>
+<script src="{origin}/__bridge.js"></script>
+</body>
+</html>"#,
+        title = escape(&title),
+    );
+    ok(html.into_bytes(), "text/html; charset=utf-8")
+}
+
+fn inject_bridge(html: &str, origin: &str) -> String {
+    let tag = format!(r#"<script src="{origin}/__bridge.js"></script>"#);
+    let lower = html.to_lowercase();
+    // <head> 바로 뒤에 넣고, 없으면 맨 앞에 넣는다. (문서 스크립트보다 먼저 등록되어야 클릭을 놓치지 않는다)
+    if let Some(i) = lower.find("<head") {
+        if let Some(close) = lower[i..].find('>') {
+            let at = i + close + 1;
+            return format!("{}{}{}", &html[..at], tag, &html[at..]);
+        }
+    }
+    format!("{tag}{html}")
+}
+
+fn serve_raw(file: &Path) -> Response<Vec<u8>> {
+    match std::fs::read(file) {
+        Ok(data) => {
+            let mime = match file.extension().and_then(|e| e.to_str()) {
+                Some("js" | "mjs") => "text/javascript; charset=utf-8".to_string(),
+                _ => {
+                    let m = mime_guess::from_path(file).first_or_octet_stream();
+                    if m.type_() == "text" { format!("{m}; charset=utf-8") } else { m.to_string() }
+                }
+            };
+            ok(data, &mime)
+        }
+        Err(_) => not_found(&file.to_string_lossy()),
+    }
+}
+
+fn ok(body: Vec<u8>, mime: &str) -> Response<Vec<u8>> {
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, mime)
+        .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
+        .header(header::CACHE_CONTROL, "no-store")
+        .body(body)
+        .unwrap()
+}
+
+fn not_found(what: &str) -> Response<Vec<u8>> {
+    Response::builder()
+        .status(StatusCode::NOT_FOUND)
+        .header(header::CONTENT_TYPE, "text/plain; charset=utf-8")
+        .body(format!("Not found: {what}").into_bytes())
+        .unwrap()
+}
+
+fn escape(s: &str) -> String {
+    s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
+}

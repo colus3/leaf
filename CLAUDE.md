@@ -51,11 +51,16 @@ shared/samples/    렌더러·앱 확인용 샘플 볼트 (llm-wiki)
 - `leaf://app/<경로>` — 번들된 `shared/renderer/web` 파일
 - `leaf://vault/<상대경로>` — 볼트 파일. `.md`·텍스트는 HTML 껍데기로 감싸서 렌더링, `?raw`면 원본, 나머지(HTML·이미지)는 그대로
 - `leaf://wikilink/<이름>` — 이름으로 파일을 찾음 (`![[이미지.png]]` 임베드, `[[문서#헤딩]]` 링크)
-- HTML 껍데기는 `window.LEAF = {mode: "markdown"|"code", source, language}`를 넣고 vendor 스크립트와 `leaf.js`를 로드한다 (`ios/Leaf/Rendering/RenderPage.swift`)
+- HTML 껍데기는 `window.LEAF = {mode: "markdown"|"code", source, language, appBase?, wikilinkBase?}`를 넣고 vendor 스크립트와 `leaf.js`를 로드한다 (`ios/Leaf/Rendering/RenderPage.swift`)
+  - `appBase`: 번들 파일 접두어(기본: `leaf.js`가 있는 디렉토리), `wikilinkBase`: 위키링크 접두어(기본: `leaf://wikilink/`). 상세는 `design/README.md`
 - 링크 클릭은 앱이 가로채서 앱 내 탐색으로 처리하고, http(s)는 외부 브라우저로 연다
 - 헤딩 id는 `leaf.js`의 `slugify`가 만들며 `[[문서#헤딩]]` 앵커도 같은 함수를 쓴다
 
 플랫폼마다 커스텀 스킴 지원 방식이 다르다(Windows WebView2 등). 다르면 이 계약의 의미를 지키는 방향으로 맞춘다.
+- desktop: 경로 prefix(`/app/`, `/vault/`, `/wikilink/`)로 라우팅. origin은 macOS `leaf://localhost`, Windows `http://leaf.localhost`
+- android: `https://appassets.androidplatform.net/{app,vault,wikilink}/` + `shouldInterceptRequest`
+
+위키링크 해석 규칙(경로 접미사 매칭, NFC+소문자, 동률 처리)은 `core/README.md`가 기준이며 iOS `VaultScanner`도 같은 규칙을 따른다.
 
 ## 개발 명령
 
@@ -63,6 +68,10 @@ shared/samples/    렌더러·앱 확인용 샘플 볼트 (llm-wiki)
 cd ios && xcodegen generate && open Leaf.xcodeproj         # iOS
 xcodebuild -project ios/Leaf.xcodeproj -scheme Leaf -destination 'generic/platform=iOS Simulator' build
 ./shared/renderer/fetch-vendor.sh                           # 렌더러 JS 라이브러리 갱신
+cargo test -p leaf-core                                     # core 테스트
+cargo run -p leaf-cli -- -C shared/samples/llm-wiki ls      # CLI 확인
+cd desktop && npm install && LEAF_VAULT=<볼트> npx tauri dev  # 데스크톱
+node design/tokens/build.mjs                                # 디자인 토큰 → tokens.css, LeafTokens.swift
 ```
 
 `.xcodeproj`는 생성물이라 커밋하지 않는다.

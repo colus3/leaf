@@ -1,0 +1,49 @@
+<!doctype html>
+<html lang="ko">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>Leaf</title>
+</head>
+<body>
+  <div id="app">
+    <aside id="sidebar">
+      <div id="sidebar-head">
+        <span id="vault-name">Leaf</span>
+        <button id="btn-home" class="icon" title="홈" disabled>홈</button>
+        <button id="btn-open" class="icon" title="폴더 열기">열기</button>
+        <button id="btn-clone" class="icon" title="저장소 가져오기">clone</button>
+      </div>
+      <input id="search" type="search" placeholder="검색 (Cmd/Ctrl+K)">
+      <nav id="tree"></nav>
+      <nav id="results" hidden></nav>
+      <div id="git-line" hidden><span class="dot"></span><span id="git-text"></span></div>
+      <div id="sidebar-resizer"></div>
+    </aside>
+    <main id="main">
+      <header id="toolbar">
+        <button id="btn-back" title="뒤로" disabled>←</button>
+        <button id="btn-forward" title="앞으로" disabled>→</button>
+        <span id="doc-title"></span><span id="dirty-dot" hidden></span>
+        <span id="toolbar-spacer"></span>
+        <button id="btn-edit" hidden>편집</button>
+        <button id="btn-save" hidden>저장</button>
+        <button id="btn-cancel" hidden>취소</button>
+      </header>
+      <div id="stage">
+        <div id="empty">
+          <img src="/leaf-256.png" alt="">
+          <div id="empty-msg">폴더를 열어 문서를 읽으세요.</div>
+          <div class="actions"><button id="btn-clone-empty">저장소 가져오기(clone)</button><button id="btn-open-empty" class="primary">폴더 열기</button></div>
+        </div>
+        <iframe id="viewer" hidden></iframe>
+        <textarea id="editor" spellcheck="false" hidden></textarea>
+      </div>
+      <div id="backlinks" hidden><div id="backlinks-head"></div><div id="backlinks-list" hidden></div></div>
+      <div id="toast" hidden></div>
+    </main>
+  </div>
+  <script type="module" src="/src/main.ts"></script>
+</body>
+</html>

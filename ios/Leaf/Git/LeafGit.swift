@@ -1,0 +1,354 @@
+import Foundation
+import libgit2
+
+/// libgit2(C API)를 감싼 얇은 Swift 래퍼. 모든 함수는 블로킹이므로 메인 스레드 밖에서 호출한다.
+/// 지원: clone, status, pull(fast-forward만), commit(전체 add), push. 인증은 HTTPS + PAT.
+enum LeafGit {
+    private static let initialized: Bool = {
+        git_libgit2_init()
+        return true
+    }()
+
+    // MARK: - clone
+
+    static func clone(url: String, to directory: URL, credentials: GitCredentials?) throws {
+        _ = initialized
+        let auth = AuthContext(credentials)
+        var options = git_clone_options()
+        try check(git_clone_options_init(&options, UInt32(GIT_CLONE_OPTIONS_VERSION)))
+        options.fetch_opts.callbacks.credentials = credentialCallback
+
+        var repo: OpaquePointer?
+        let code = withExtendedLifetime(auth) {
+            options.fetch_opts.callbacks.payload = Unmanaged.passUnretained(auth).toOpaque()
+            return git_clone(&repo, url, directory.path, &options)
+        }
+        if let repo { git_repository_free(repo) }
+        try check(code, auth: auth)
+    }
+
+    /// 테스트용: 빈 bare 저장소를 만든다.
+    static func initBare(at directory: URL) throws {
+        _ = initialized
+        var repo: OpaquePointer?
+        try check(git_repository_init(&repo, directory.path, 1))
+        git_repository_free(repo)
+    }
+
+    // MARK: - status
+
+    static func isRepository(at directory: URL) -> Bool {
+        _ = initialized
+        var repo: OpaquePointer?
+        guard git_repository_open(&repo, directory.path) == 0, let repo else { return false }
+        git_repository_free(repo)
+        return true
+    }
+
+    static func status(at directory: URL) throws -> GitStatus {
+        let repo = try open(directory)
+        defer { git_repository_free(repo) }
+
+        var status = GitStatus(branch: "(detached)", changes: [], ahead: nil, behind: nil, remoteURL: nil)
+        status.remoteURL = remoteURL(repo)
+
+        var head: OpaquePointer?
+        if git_repository_head(&head, repo) == 0, let head {
+            defer { git_reference_free(head) }
+            if let name = git_reference_shorthand(head) { status.branch = String(cString: name) }
+            if git_reference_is_branch(head) != 0,
+               let local = git_reference_target(head),
+               let upstream = upstreamOID(repo, branch: status.branch) {
+                var localOID = local.pointee
+                var upstreamOID = upstream
+                var ahead = 0, behind = 0
+                if git_graph_ahead_behind(&ahead, &behind, repo, &localOID, &upstreamOID) == 0 {
+                    status.ahead = ahead
+                    status.behind = behind
+                }
+            }
+        } else {
+            status.branch = "(커밋 없음)"
+        }
+
+        var options = git_status_options()
+        try check(git_status_options_init(&options, UInt32(GIT_STATUS_OPTIONS_VERSION)))
+        options.show = GIT_STATUS_SHOW_INDEX_AND_WORKDIR
+        options.flags = GIT_STATUS_OPT_INCLUDE_UNTRACKED.rawValue
+            | GIT_STATUS_OPT_RECURSE_UNTRACKED_DIRS.rawValue
+            | GIT_STATUS_OPT_EXCLUDE_SUBMODULES.rawValue
+
+        var list: OpaquePointer?
+        try check(git_status_list_new(&list, repo, &options))
+        defer { git_status_list_free(list) }
+
+        let count = git_status_list_entrycount(list)
+        for index in 0..<count {
+            guard let entry = git_status_byindex(list, index)?.pointee else { continue }
+            let flags = entry.status.rawValue
+            let delta = entry.index_to_workdir ?? entry.head_to_index
+            guard let delta else { continue }
+            let path = delta.pointee.new_file.path ?? delta.pointee.old_file.path
+            guard let path else { continue }
+
+            let kind: GitFileChange.Kind
+            if flags & GIT_STATUS_CONFLICTED.rawValue != 0 {
+                kind = .conflicted
+            } else if flags & (GIT_STATUS_WT_DELETED.rawValue | GIT_STATUS_INDEX_DELETED.rawValue) != 0 {
+                kind = .deleted
+            } else if flags & (GIT_STATUS_WT_NEW.rawValue | GIT_STATUS_INDEX_NEW.rawValue) != 0 {
+                kind = .added
+            } else {
+                kind = .modified
+            }
+            status.changes.append(GitFileChange(path: String(cString: path), kind: kind))
+        }
+        status.changes.sort { $0.path.localizedStandardCompare($1.path) == .orderedAscending }
+        return status
+    }
+
+    // MARK: - pull (fetch + fast-forward)
+
+    static func pull(at directory: URL, credentials: GitCredentials?) throws -> GitPullResult {
+        let repo = try open(directory)
+        defer { git_repository_free(repo) }
+        let auth = AuthContext(credentials)
+
+        // 1) fetch origin
+        var remote: OpaquePointer?
+        try check(git_remote_lookup(&remote, repo, "origin"), message: "origin 원격 저장소가 없습니다.")
+        defer { git_remote_free(remote) }
+
+        var fetchOptions = git_fetch_options()
+        try check(git_fetch_options_init(&fetchOptions, UInt32(GIT_FETCH_OPTIONS_VERSION)))
+        fetchOptions.callbacks.credentials = credentialCallback
+        let fetchCode = withExtendedLifetime(auth) {
+            fetchOptions.callbacks.payload = Unmanaged.passUnretained(auth).toOpaque()
+            return git_remote_fetch(remote, nil, &fetchOptions, nil)
+        }
+        try check(fetchCode, auth: auth)
+
+        // 2) 현재 브랜치의 원격 추적 브랜치와 비교
+        var head: OpaquePointer?
+        try check(git_repository_head(&head, repo), message: "현재 브랜치에 커밋이 없습니다.")
+        defer { git_reference_free(head) }
+        guard git_reference_is_branch(head) != 0, let name = git_reference_shorthand(head) else {
+            throw GitError("브랜치가 아닌 상태(detached HEAD)에서는 pull할 수 없습니다.")
+        }
+        let branch = String(cString: name)
+        guard var upstream = upstreamOID(repo, branch: branch) else {
+            throw GitError("원격에 ‘\(branch)’ 브랜치가 없습니다.")
+        }
+
+        var annotated: OpaquePointer?
+        try check(git_annotated_commit_lookup(&annotated, repo, &upstream))
+        defer { git_annotated_commit_free(annotated) }
+
+        var analysis = GIT_MERGE_ANALYSIS_NONE
+        var preference = GIT_MERGE_PREFERENCE_NONE
+        var heads: [OpaquePointer?] = [annotated]
+        try check(heads.withUnsafeMutableBufferPointer {
+            git_merge_analysis(&analysis, &preference, repo, $0.baseAddress, 1)
+        })
+
+        let flags = analysis.rawValue
+        if flags & GIT_MERGE_ANALYSIS_UP_TO_DATE.rawValue != 0 {
+            return .upToDate
+        }
+        guard flags & GIT_MERGE_ANALYSIS_FASTFORWARD.rawValue != 0 else {
+            throw GitError(
+                "로컬과 원격이 갈라져 자동으로 합칠 수 없습니다. 다른 기기에서 먼저 정리한 뒤 다시 pull하세요.",
+                kind: .conflict
+            )
+        }
+
+        // 3) fast-forward: 작업 트리를 체크아웃(SAFE)한 뒤 브랜치 ref를 옮긴다.
+        var object: OpaquePointer?
+        try check(git_object_lookup(&object, repo, &upstream, GIT_OBJECT_COMMIT))
+        defer { git_object_free(object) }
+
+        var checkout = git_checkout_options()
+        try check(git_checkout_options_init(&checkout, UInt32(GIT_CHECKOUT_OPTIONS_VERSION)))
+        checkout.checkout_strategy = GIT_CHECKOUT_SAFE.rawValue
+        let checkoutCode = git_checkout_tree(repo, object, &checkout)
+        if checkoutCode != 0 {
+            throw GitError(
+                "커밋하지 않은 로컬 변경이 원격 변경과 겹칩니다. 먼저 commit하거나 변경을 되돌리세요.",
+                kind: .conflict
+            )
+        }
+        var newRef: OpaquePointer?
+        try check(git_reference_set_target(&newRef, head, &upstream, "pull: fast-forward"))
+        git_reference_free(newRef)
+        return .fastForwarded
+    }
+
+    // MARK: - commit (전체 add)
+
+    @discardableResult
+    static func commitAll(at directory: URL, message: String, identity: GitIdentity) throws -> String {
+        let repo = try open(directory)
+        defer { git_repository_free(repo) }
+
+        var index: OpaquePointer?
+        try check(git_repository_index(&index, repo))
+        defer { git_index_free(index) }
+        try check(git_index_add_all(index, nil, 0, nil, nil))
+        try check(git_index_update_all(index, nil, nil, nil))
+        try check(git_index_write(index))
+
+        var treeOID = git_oid()
+        try check(git_index_write_tree(&treeOID, index))
+        var tree: OpaquePointer?
+        try check(git_tree_lookup(&tree, repo, &treeOID))
+        defer { git_tree_free(tree) }
+
+        // 부모 커밋 (첫 커밋이면 없음)
+        var parent: OpaquePointer?
+        var hasParent = false
+        var headRef: OpaquePointer?
+        if git_repository_head(&headRef, repo) == 0, let headRef {
+            defer { git_reference_free(headRef) }
+            if let oid = git_reference_target(headRef) {
+                var parentOID = oid.pointee
+                if git_commit_lookup(&parent, repo, &parentOID) == 0 { hasParent = true }
+            }
+        }
+        defer { if hasParent { git_commit_free(parent) } }
+
+        // 변경이 없으면 커밋하지 않는다.
+        if hasParent, let parentTree = commitTreeOID(parent), git_oid_equal(&treeOID, [parentTree]) != 0 {
+            throw GitError("커밋할 변경사항이 없습니다.", kind: .nothingToCommit)
+        }
+
+        var signature: UnsafeMutablePointer<git_signature>?
+        try check(git_signature_now(&signature, identity.name, identity.email))
+        defer { git_signature_free(signature) }
+
+        var commitOID = git_oid()
+        var parents: [OpaquePointer?] = hasParent ? [parent] : []
+        let code = parents.withUnsafeMutableBufferPointer { buffer in
+            git_commit_create(
+                &commitOID, repo, "HEAD", signature, signature, nil, message, tree,
+                buffer.count, buffer.baseAddress
+            )
+        }
+        try check(code)
+        return oidString(commitOID)
+    }
+
+    // MARK: - push
+
+    static func push(at directory: URL, credentials: GitCredentials?) throws {
+        let repo = try open(directory)
+        defer { git_repository_free(repo) }
+        let auth = AuthContext(credentials)
+
+        var head: OpaquePointer?
+        try check(git_repository_head(&head, repo), message: "푸시할 커밋이 없습니다.")
+        defer { git_reference_free(head) }
+        guard git_reference_is_branch(head) != 0, let name = git_reference_name(head) else {
+            throw GitError("브랜치가 아닌 상태(detached HEAD)에서는 push할 수 없습니다.")
+        }
+        let refName = String(cString: name)
+
+        var remote: OpaquePointer?
+        try check(git_remote_lookup(&remote, repo, "origin"), message: "origin 원격 저장소가 없습니다.")
+        defer { git_remote_free(remote) }
+
+        var options = git_push_options()
+        try check(git_push_options_init(&options, UInt32(GIT_PUSH_OPTIONS_VERSION)))
+        options.callbacks.credentials = credentialCallback
+
+        let refspec = strdup("\(refName):\(refName)")
+        defer { free(refspec) }
+        var specs: [UnsafeMutablePointer<CChar>?] = [refspec]
+        let code = specs.withUnsafeMutableBufferPointer { buffer in
+            var array = git_strarray(strings: buffer.baseAddress, count: 1)
+            return withExtendedLifetime(auth) {
+                options.callbacks.payload = Unmanaged.passUnretained(auth).toOpaque()
+                return git_remote_push(remote, &array, &options)
+            }
+        }
+        try check(code, auth: auth)
+    }
+
+    // MARK: - 내부 도우미
+
+    private static func open(_ directory: URL) throws -> OpaquePointer {
+        _ = initialized
+        var repo: OpaquePointer?
+        guard git_repository_open(&repo, directory.path) == 0, let repo else {
+            throw GitError("git 저장소가 아닌 폴더입니다.")
+        }
+        return repo
+    }
+
+    private static func remoteURL(_ repo: OpaquePointer) -> String? {
+        var remote: OpaquePointer?
+        guard git_remote_lookup(&remote, repo, "origin") == 0, let remote else { return nil }
+        defer { git_remote_free(remote) }
+        return git_remote_url(remote).map { String(cString: $0) }
+    }
+
+    private static func upstreamOID(_ repo: OpaquePointer, branch: String) -> git_oid? {
+        var ref: OpaquePointer?
+        guard git_reference_lookup(&ref, repo, "refs/remotes/origin/\(branch)") == 0, let ref else { return nil }
+        defer { git_reference_free(ref) }
+        return git_reference_target(ref)?.pointee
+    }
+
+    private static func commitTreeOID(_ commit: OpaquePointer?) -> git_oid? {
+        git_commit_tree_id(commit)?.pointee
+    }
+
+    private static func oidString(_ oid: git_oid) -> String {
+        var oid = oid
+        var buffer = [CChar](repeating: 0, count: 41)
+        git_oid_tostr(&buffer, buffer.count, &oid)
+        return String(cString: buffer)
+    }
+
+    private static func lastErrorMessage() -> String {
+        git_error_last().map { String(cString: $0.pointee.message) } ?? "알 수 없는 git 오류"
+    }
+
+    private static func check(_ code: Int32, message: String? = nil, auth: AuthContext? = nil) throws {
+        guard code < 0 else { return }
+        let detail = lastErrorMessage()
+        if let auth, auth.attempts > 0 || code == GIT_EAUTH.rawValue {
+            if auth.hasCredentials {
+                throw GitError("인증에 실패했습니다. 사용자 이름과 토큰(PAT) 권한을 확인하세요. (\(detail))", kind: .authentication)
+            }
+            throw GitError("인증이 필요합니다. 토큰(PAT)을 입력하세요. (\(detail))", kind: .authentication)
+        }
+        throw GitError(message.map { "\($0) (\(detail))" } ?? detail)
+    }
+}
+
+// MARK: - 인증 콜백
+
+/// libgit2 콜백에 넘기는 인증 상태. 같은 정보로 무한 재시도하지 않도록 시도 횟수를 센다.
+private final class AuthContext: @unchecked Sendable {
+    let credentials: GitCredentials?
+    var attempts = 0
+
+    init(_ credentials: GitCredentials?) {
+        self.credentials = (credentials?.isEmpty ?? true) ? nil : credentials
+    }
+
+    var hasCredentials: Bool { credentials != nil }
+}
+
+private let credentialCallback: git_credential_acquire_cb = { out, _, usernameFromURL, _, payload in
+    guard let payload else { return GIT_PASSTHROUGH.rawValue }
+    let context = Unmanaged<AuthContext>.fromOpaque(payload).takeUnretainedValue()
+    context.attempts += 1
+    guard context.attempts == 1, let credentials = context.credentials else {
+        return GIT_EAUTH.rawValue
+    }
+    let user = credentials.username.isEmpty
+        ? (usernameFromURL.map { String(cString: $0) } ?? "git")
+        : credentials.username
+    return git_credential_userpass_plaintext_new(out, user, credentials.token)
+}

@@ -1,0 +1,261 @@
+//! 볼트 스캔, 파일 읽기/쓰기, 위키링크 해석, 홈 문서.
+
+use crate::error::{ErrorKind, LeafError, Result};
+use crate::links::{self, WikiLink};
+use serde::Serialize;
+use std::collections::HashMap;
+use std::fs;
+use std::path::{Component, Path, PathBuf};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FileKind {
+    Markdown,
+    Html,
+    Pdf,
+    Image,
+    Other,
+    /// 폴더
+    Directory,
+}
+
+impl FileKind {
+    pub fn from_path(path: &str) -> FileKind {
+        let ext = path.rsplit_once('.').map(|(_, e)| e.to_lowercase()).unwrap_or_default();
+        match ext.as_str() {
+            "md" | "markdown" => FileKind::Markdown,
+            "html" | "htm" => FileKind::Html,
+            "pdf" => FileKind::Pdf,
+            "png" | "jpg" | "jpeg" | "gif" | "svg" | "webp" | "bmp" | "ico" | "avif" => FileKind::Image,
+            _ => FileKind::Other,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct FileNode {
+    pub name: String,
+    /// 볼트 루트 기준 상대경로 (`/` 구분). 루트의 자식은 이름과 같다.
+    pub path: String,
+    pub kind: FileKind,
+    /// 폴더면 Some (비어 있어도), 파일이면 None
+    pub children: Option<Vec<FileNode>>,
+}
+
+/// 트리에서 제외할 폴더 (`.`으로 시작하는 숨김 항목은 항상 제외)
+const IGNORED_DIRS: &[&str] = &["node_modules"];
+/// 홈 문서 후보 (iOS Workspace.homeCandidates 와 동일)
+const HOME_CANDIDATES: &[&str] = &["index.md", "readme.md", "home.md", "wiki/index.md", "wiki/readme.md"];
+
+/// 열린 볼트의 스냅샷. 파일이 바뀌면 `refresh()` 로 다시 스캔한다.
+#[derive(Debug, Clone)]
+pub struct Vault {
+    root: PathBuf,
+    tree: Vec<FileNode>,
+    /// 파일만 (폴더 제외), 경로 오름차순
+    files: Vec<FileNode>,
+    /// 위키링크 키(소문자) → 상대경로
+    link_index: HashMap<String, String>,
+    /// 정규화한 전체 상대경로 → 상대경로 (상대 markdown 링크 해석용)
+    path_index: HashMap<String, String>,
+}
+
+impl Vault {
+    pub fn open(root: impl AsRef<Path>) -> Result<Vault> {
+        let root = root.as_ref().to_path_buf();
+        if !root.is_dir() {
+            return Err(LeafError::new(ErrorKind::InvalidPath, format!("폴더가 아님: {}", root.display())));
+        }
+        let mut v = Vault { root, tree: vec![], files: vec![], link_index: HashMap::new(), path_index: HashMap::new() };
+        v.refresh()?;
+        Ok(v)
+    }
+
+    /// 디스크를 다시 스캔한다 (pull, 편집 후 호출).
+    pub fn refresh(&mut self) -> Result<()> {
+        let mut files = Vec::new();
+        self.tree = scan_dir(&self.root, "", &mut files)?;
+        files.sort_by(|a, b| a.path.cmp(&b.path));
+        self.files = files;
+        self.link_index = build_link_index(&self.files);
+        self.path_index = self.files.iter().map(|f| (norm_key(&f.path), f.path.clone())).collect();
+        Ok(())
+    }
+
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+    pub fn tree(&self) -> &[FileNode] {
+        &self.tree
+    }
+    pub fn files(&self) -> &[FileNode] {
+        &self.files
+    }
+
+    /// 홈 문서의 상대경로: index.md, wiki/index.md 등 → 없으면 첫 markdown
+    pub fn home(&self) -> Option<String> {
+        for cand in HOME_CANDIDATES {
+            if let Some(f) = self.files.iter().find(|f| f.path.to_lowercase() == *cand) {
+                return Some(f.path.clone());
+            }
+        }
+        self.files.iter().find(|f| f.kind == FileKind::Markdown).map(|f| f.path.clone())
+    }
+
+    /// `leaf://wikilink/<이름>` 해석. 대소문자 무시, 상대경로/파일명/확장자 없는 md 이름 모두 매칭.
+    /// 같은 이름이면 루트에 가까운 파일이 이긴다. `#헤딩`이 붙어 있으면 무시한다.
+    pub fn resolve_wikilink(&self, name: &str) -> Option<String> {
+        let name = name.split('#').next().unwrap_or("");
+        let key = norm_key(name.trim().trim_start_matches("./").trim_start_matches('/'));
+        if key.is_empty() {
+            return None;
+        }
+        self.link_index.get(&key).or_else(|| self.link_index.get(&format!("{key}.md"))).cloned()
+    }
+
+    /// 문서 `from` 안의 상대 markdown 링크 `[텍스트](href)` 를 파일로 해석한다.
+    /// `#헤딩`/`?쿼리` 제거, 퍼센트 디코딩, `/`로 시작하면 볼트 루트 기준, 확장자 없으면 `.md` 시도.
+    /// 외부 URL(`scheme:`), 순수 앵커, 볼트 밖으로 나가는 경로는 None.
+    pub fn resolve_relative_link(&self, from: &str, href: &str) -> Option<String> {
+        let href = href.trim().trim_start_matches('<').trim_end_matches('>');
+        if href.is_empty() || href.starts_with('#') || href.contains("://") || href.starts_with("mailto:") {
+            return None;
+        }
+        let href = href.split(['#', '?']).next().unwrap_or("");
+        let decoded = links::percent_decode(href);
+        if decoded.is_empty() {
+            return None;
+        }
+        let mut parts: Vec<&str> = Vec::new();
+        if !decoded.starts_with('/') {
+            let dir = from.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
+            parts.extend(dir.split('/').filter(|s| !s.is_empty()));
+        }
+        for seg in decoded.split('/') {
+            match seg {
+                "" | "." => {}
+                ".." => {
+                    parts.pop()?;
+                }
+                s => parts.push(s),
+            }
+        }
+        let path = parts.join("/");
+        let key = norm_key(&path);
+        self.path_index.get(&key).or_else(|| self.path_index.get(&format!("{key}.md"))).cloned()
+    }
+
+    /// 상대경로를 실제 경로로 바꾼다. 볼트 밖으로 벗어나는 경로는 거부한다.
+    pub fn abs_path(&self, rel: &str) -> Result<PathBuf> {
+        let mut out = self.root.clone();
+        for c in Path::new(rel.trim_matches('/')).components() {
+            match c {
+                Component::Normal(s) => out.push(s),
+                Component::CurDir => {}
+                _ => return Err(LeafError::new(ErrorKind::InvalidPath, format!("허용되지 않는 경로: {rel}"))),
+            }
+        }
+        Ok(out)
+    }
+
+    /// 파일을 텍스트(UTF-8)로 읽는다.
+    pub fn read_text(&self, rel: &str) -> Result<String> {
+        Ok(fs::read_to_string(self.abs_path(rel)?)?)
+    }
+
+    /// 파일 원본 바이트 (이미지, PDF 등)
+    pub fn read_bytes(&self, rel: &str) -> Result<Vec<u8>> {
+        Ok(fs::read(self.abs_path(rel)?)?)
+    }
+
+    /// 텍스트 파일을 저장한다 (없는 상위 폴더는 만든다). 저장 후 호출자가 `refresh()` 할 것.
+    pub fn write_text(&self, rel: &str, content: &str) -> Result<()> {
+        let p = self.abs_path(rel)?;
+        if let Some(dir) = p.parent() {
+            fs::create_dir_all(dir)?;
+        }
+        Ok(fs::write(p, content)?)
+    }
+
+    /// 문서가 나가는 위키링크 (markdown 만). `resolved` 에 대상 상대경로가 채워진다.
+    pub fn outgoing_links(&self, rel: &str) -> Result<Vec<WikiLink>> {
+        let text = self.read_text(rel)?;
+        Ok(links::parse_wikilinks(&text)
+            .into_iter()
+            .map(|mut l| {
+                l.resolved = if l.target.is_empty() { Some(rel.to_string()) } else { self.resolve_wikilink(&l.target) };
+                l
+            })
+            .collect())
+    }
+
+    /// 이 문서를 가리키는 다른 문서들 (자기 자신 제외).
+    pub fn backlinks(&self, rel: &str) -> Vec<links::Backlink> {
+        links::backlinks(self, rel)
+    }
+}
+
+fn scan_dir(dir: &Path, prefix: &str, files: &mut Vec<FileNode>) -> Result<Vec<FileNode>> {
+    let mut nodes = Vec::new();
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let name = entry.file_name().to_string_lossy().to_string();
+        if name.starts_with('.') {
+            continue;
+        }
+        let path = if prefix.is_empty() { name.clone() } else { format!("{prefix}/{name}") };
+        // 심볼릭 링크는 가리키는 대상 기준으로 판단
+        let is_dir = entry.path().is_dir();
+        if is_dir {
+            if IGNORED_DIRS.contains(&name.as_str()) {
+                continue;
+            }
+            let children = scan_dir(&entry.path(), &path, files)?;
+            nodes.push(FileNode { name, path, kind: FileKind::Directory, children: Some(children) });
+        } else {
+            let node = FileNode { kind: FileKind::from_path(&name), name, path, children: None };
+            files.push(node.clone());
+            nodes.push(node);
+        }
+    }
+    // 폴더 먼저, 그다음 이름순 (대소문자 무시)
+    nodes.sort_by(|a, b| {
+        let (ad, bd) = (a.kind == FileKind::Directory, b.kind == FileKind::Directory);
+        bd.cmp(&ad).then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+    });
+    Ok(nodes)
+}
+
+/// 링크 키 정규화: 유니코드 NFC + 소문자 (macOS 파일명은 NFD 일 수 있다)
+fn norm_key(s: &str) -> String {
+    use unicode_normalization::UnicodeNormalization;
+    s.nfc().collect::<String>().to_lowercase()
+}
+
+/// 위키링크 키 규칙 (README 참고): 경로의 모든 접미사(`/` 경계)가 키가 되고,
+/// markdown 은 확장자 뗀 형태도 키가 된다. 얕은 파일이 먼저, 같은 깊이면 경로 순.
+fn build_link_index(files: &[FileNode]) -> HashMap<String, String> {
+    let mut sorted: Vec<&FileNode> = files.iter().collect();
+    sorted.sort_by(|a, b| {
+        a.path.matches('/').count().cmp(&b.path.matches('/').count()).then_with(|| a.path.to_lowercase().cmp(&b.path.to_lowercase()))
+    });
+    let mut index = HashMap::new();
+    for f in sorted {
+        let segs: Vec<&str> = f.path.split('/').collect();
+        for start in 0..segs.len() {
+            let suffix = norm_key(&segs[start..].join("/"));
+            if f.kind == FileKind::Markdown {
+                index.entry(strip_ext(&suffix)).or_insert_with(|| f.path.clone());
+            }
+            index.entry(suffix).or_insert_with(|| f.path.clone());
+        }
+    }
+    index
+}
+
+fn strip_ext(s: &str) -> String {
+    match s.rsplit_once('.') {
+        Some((stem, _)) => stem.to_string(),
+        None => s.to_string(),
+    }
+}

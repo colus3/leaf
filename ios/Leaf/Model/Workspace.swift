@@ -14,13 +14,19 @@ final class Workspace {
     /// 값이 바뀌면 열린 문서를 다시 렌더링한다.
     private(set) var reloadToken = 0
     var isImporterPresented = false
+    var isSyncPresented = false
     var errorMessage: String?
     /// 편집 모드 (markdown/텍스트 파일에만 적용)
     var isEditing = false
     /// 값이 바뀌면 열린 편집기가 즉시 저장한다 (⌘S).
     private(set) var saveRequest = 0
 
+    private(set) var backlinks: [URL: [Backlink]] = [:]
+    /// git 동기화 상태와 동작
+    let sync = SyncModel()
+
     private var linkIndex: [String: URL] = [:]
+    private(set) var texts: [URL: String] = [:]
     private var backStack: [URL] = []
     private var forwardStack: [URL] = []
     private var scopedURL: URL?
@@ -32,6 +38,7 @@ final class Workspace {
     var canGoForward: Bool { !forwardStack.isEmpty }
 
     init() {
+        sync.onFilesChanged = { [weak self] in self?.rescan() }
         #if DEBUG
         // 개발용: `-LeafOpenVault <경로>` 실행 인자로 폴더를 바로 연다.
         if let path = UserDefaults.standard.string(forKey: "LeafOpenVault") {
@@ -55,11 +62,13 @@ final class Workspace {
         backStack.removeAll()
         forwardStack.removeAll()
         saveBookmark(for: url)
+        sync.attach(root: rootURL)
         rescan(selectHome: true)
     }
 
     func rescan(selectHome: Bool = false) {
         guard let root = rootURL else { return }
+        sync.refresh()
         Task {
             let snapshot = await Task.detached(priority: .userInitiated) {
                 VaultScanner.scan(root: root)
@@ -68,8 +77,15 @@ final class Workspace {
             tree = snapshot.tree
             files = snapshot.files
             linkIndex = snapshot.linkIndex
-            if selectHome, selection == nil {
-                selection = homeDocument()
+            texts = snapshot.texts
+            backlinks = snapshot.backlinks
+            // pull 등으로 열려 있던 문서가 사라졌으면 홈으로 돌아간다.
+            if let current = selection, !FileManager.default.fileExists(atPath: current.path) {
+                selection = nil
+                isEditing = false
+            }
+            if selectHome || selection == nil {
+                selection = selection ?? homeDocument()
             }
             reloadToken += 1
         }
@@ -143,7 +159,8 @@ final class Workspace {
             throw CocoaError(.fileWriteNoPermission)
         }
         try Data(text.utf8).write(to: url, options: .atomic)
-        reloadToken += 1
+        // 본문 검색·백링크 인덱스와 git 상태도 함께 갱신한다 (rescan이 reloadToken을 올린다).
+        rescan()
     }
 
     /// 렌더러 안에서 클릭된 leaf:// 링크를 처리한다.
@@ -172,9 +189,7 @@ final class Workspace {
     // MARK: - 경로 변환
 
     func resolveWikilink(_ target: String) -> URL? {
-        let key = target.trimmingCharacters(in: .whitespaces).lowercased()
-        guard !key.isEmpty else { return nil }
-        return linkIndex[key] ?? linkIndex[key + ".md"]
+        VaultScanner.resolveWikilink(target, in: linkIndex)
     }
 
     /// leaf://vault/<상대경로> → 실제 파일 URL. 볼트 밖으로 벗어나는 경로는 거부한다.

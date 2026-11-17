@@ -1,0 +1,8 @@
+# Leaf Rust workspace. desktop/src-tauri 는 desktop 담당이 members 에 추가한다.
+[workspace]
+resolver = "2"
+members = ["core", "cli", "desktop/src-tauri"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"

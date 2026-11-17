@@ -6,6 +6,27 @@ struct VaultSnapshot: Sendable {
     var files: [FileNode] = []
     /// 위키링크 해석용: 소문자 키 → 파일 URL
     var linkIndex: [String: URL] = [:]
+    /// 본문 검색용: markdown·텍스트 파일의 내용
+    var texts: [URL: String] = [:]
+    /// 대상 문서 → 그 문서를 링크한 문서들
+    var backlinks: [URL: [Backlink]] = [:]
+}
+
+/// 다른 문서가 이 문서를 가리키는 링크 하나
+struct Backlink: Identifiable, Hashable, Sendable {
+    let source: URL
+    /// 링크가 들어 있는 줄
+    let context: String
+    var id: String { source.path + "\u{0}" + context }
+}
+
+/// 본문 검색 결과 (파일 하나당 하나)
+struct SearchHit: Identifiable, Hashable, Sendable {
+    let url: URL
+    /// 첫 일치 주변 줄
+    let snippet: String
+    let matchCount: Int
+    var id: URL { url }
 }
 
 enum VaultScanner {
@@ -17,24 +38,155 @@ enum VaultScanner {
         snapshot.tree = children(of: root, files: &snapshot.files)
 
         // 짧은 경로가 우선하도록 정렬 후 인덱싱 (같은 이름이면 루트에 가까운 파일이 이김)
-        let sorted = snapshot.files.sorted { $0.url.pathComponents.count < $1.url.pathComponents.count }
+        // 깊이가 같으면 소문자 경로 사전순으로 고정한다 (core와 동일, 정렬 안정성에 기대지 않음).
+        let sorted = snapshot.files.sorted {
+            let (l, r) = ($0.url.pathComponents.count, $1.url.pathComponents.count)
+            if l != r { return l < r }
+            return $0.url.path.lowercased() < $1.url.path.lowercased()
+        }
         let rootPath = root.standardizedFileURL.path
         for file in sorted {
             for key in linkKeys(for: file.url, rootPath: rootPath) where snapshot.linkIndex[key] == nil {
                 snapshot.linkIndex[key] = file.url
             }
         }
+        loadTexts(into: &snapshot)
+        snapshot.backlinks = buildBacklinks(snapshot, rootPath: rootPath)
         return snapshot
     }
 
-    /// 파일 하나에 대한 위키링크 키들: 상대경로/파일명, markdown은 확장자 없는 형태도 포함
+    // MARK: - 본문 · 링크 인덱스
+
+    private static let maxIndexedBytes = 1_000_000
+
+    private static func loadTexts(into snapshot: inout VaultSnapshot) {
+        for file in snapshot.files {
+            switch file.kind {
+            case .markdown, .text:
+                guard let data = try? Data(contentsOf: file.url), data.count <= maxIndexedBytes,
+                      let text = String(data: data, encoding: .utf8) else { continue }
+                snapshot.texts[file.url] = text
+            default:
+                continue
+            }
+        }
+    }
+
+    /// 위키링크 해석 규칙(Workspace.resolveWikilink, core와 동일): 소문자 + 공백 제거 후 `이름` 또는 `이름.md`
+    static func resolveWikilink(_ target: String, in linkIndex: [String: URL]) -> URL? {
+        var key = target.trimmingCharacters(in: .whitespacesAndNewlines).precomposedStringWithCanonicalMapping.lowercased()
+        while key.hasPrefix("./") { key.removeFirst(2) }
+        key = String(key.drop(while: { $0 == "/" }))
+        guard !key.isEmpty else { return nil }
+        return linkIndex[key] ?? linkIndex[key + ".md"]
+    }
+
+    // [[대상]], [[대상#헤딩]], [[대상|별칭]], ![[임베드]]
+    private static let wikilinkRegex = try! NSRegularExpression(pattern: #"\[\[([^\[\]|#]+)(?:#[^\[\]|]*)?(?:\|[^\[\]]*)?\]\]"#)
+    // [텍스트](상대/경로.md#헤딩)
+    private static let markdownLinkRegex = try! NSRegularExpression(pattern: #"\[[^\]]*\]\(([^)\s]+)(?:\s+"[^"]*")?\)"#)
+
+    private static func buildBacklinks(_ snapshot: VaultSnapshot, rootPath: String) -> [URL: [Backlink]] {
+        var result: [URL: [Backlink]] = [:]
+        let known = Set(snapshot.files.map { $0.url.standardizedFileURL })
+        for (source, text) in snapshot.texts where DocumentKind(url: source) == .markdown {
+            let ns = text as NSString
+            let full = NSRange(location: 0, length: ns.length)
+            let codeRanges = codeRanges(in: text)
+            func inCode(_ range: NSRange) -> Bool { codeRanges.contains { NSIntersectionRange($0, range).length > 0 } }
+            var seen = Set<URL>()
+
+            func record(_ target: URL?, at range: NSRange) {
+                guard let target, target != source, !seen.contains(target) else { return }
+                seen.insert(target)
+                let line = ns.substring(with: ns.lineRange(for: range)).trimmingCharacters(in: .whitespacesAndNewlines)
+                result[target, default: []].append(Backlink(source: source, context: String(line.prefix(160))))
+            }
+
+            for match in wikilinkRegex.matches(in: text, range: full) where !inCode(match.range) {
+                let target = ns.substring(with: match.range(at: 1))
+                record(resolveWikilink(target, in: snapshot.linkIndex), at: match.range)
+            }
+            for match in markdownLinkRegex.matches(in: text, range: full) where !inCode(match.range) {
+                var href = ns.substring(with: match.range(at: 1))
+                if href.hasPrefix("#") || href.contains("://") || href.hasPrefix("mailto:") { continue }
+                if let hash = href.firstIndex(of: "#") { href = String(href[..<hash]) }
+                guard let decoded = href.removingPercentEncoding, !decoded.isEmpty else { continue }
+                let base = decoded.hasPrefix("/") ? URL(filePath: rootPath, directoryHint: .isDirectory) : source.deletingLastPathComponent()
+                var url = base.appending(path: decoded).standardizedFileURL
+                if !known.contains(url) { url = base.appending(path: decoded + ".md").standardizedFileURL }
+                record(known.contains(url) ? url : nil, at: match.range)
+            }
+        }
+        for key in result.keys {
+            result[key]?.sort { $0.source.path.localizedStandardCompare($1.source.path) == .orderedAscending }
+        }
+        return result
+    }
+
+    /// 코드 펜스(``` / ~~~)와 인라인 코드(`...`) 범위. 이 안의 링크는 백링크로 치지 않는다.
+    private static func codeRanges(in text: String) -> [NSRange] {
+        let ns = text as NSString
+        var ranges: [NSRange] = []
+        var fence: (marker: Character, start: Int)?
+        var location = 0
+        while location < ns.length {
+            let lineRange = ns.lineRange(for: NSRange(location: location, length: 0))
+            let line = ns.substring(with: lineRange).trimmingCharacters(in: .whitespaces)
+            if let marker = line.first, marker == "`" || marker == "~", line.hasPrefix(String(repeating: marker, count: 3)) {
+                if let open = fence, open.marker == marker {
+                    ranges.append(NSRange(location: open.start, length: NSMaxRange(lineRange) - open.start))
+                    fence = nil
+                } else if fence == nil {
+                    fence = (marker, lineRange.location)
+                }
+            } else if fence == nil {
+                for match in inlineCodeRegex.matches(in: ns.substring(with: lineRange), range: NSRange(location: 0, length: lineRange.length)) {
+                    ranges.append(NSRange(location: lineRange.location + match.range.location, length: match.range.length))
+                }
+            }
+            location = NSMaxRange(lineRange)
+        }
+        if let open = fence { ranges.append(NSRange(location: open.start, length: ns.length - open.start)) }
+        return ranges
+    }
+
+    private static let inlineCodeRegex = try! NSRegularExpression(pattern: "(`+)[^`\\n]+?\\1")
+
+    // MARK: - 본문 검색
+
+    static func search(_ query: String, texts: [URL: String], limit: Int = 100) -> [SearchHit] {
+        let needle = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !needle.isEmpty else { return [] }
+        var hits: [SearchHit] = []
+        for (url, text) in texts {
+            guard let first = text.range(of: needle, options: [.caseInsensitive, .diacriticInsensitive]) else { continue }
+            let ns = text as NSString
+            let location = NSRange(first, in: text)
+            let line = ns.substring(with: ns.lineRange(for: location)).trimmingCharacters(in: .whitespacesAndNewlines)
+            var count = 0
+            var searchRange = text.startIndex..<text.endIndex
+            while let found = text.range(of: needle, options: [.caseInsensitive, .diacriticInsensitive], range: searchRange) {
+                count += 1
+                searchRange = found.upperBound..<text.endIndex
+                if count >= 999 { break }
+            }
+            hits.append(SearchHit(url: url, snippet: String(line.prefix(160)), matchCount: count))
+        }
+        hits.sort { ($0.matchCount, $1.url.path) > ($1.matchCount, $0.url.path) }
+        return Array(hits.prefix(limit))
+    }
+
+    /// 파일 하나에 대한 위키링크 키들: 상대경로의 모든 접미사(a/b/c.md → a/b/c.md, b/c.md, c.md),
+    /// markdown은 각각 확장자를 뗀 형태도 포함한다. (core/README.md "링크 해석 규칙")
     static func linkKeys(for url: URL, rootPath: String) -> [String] {
-        let relative = relativePath(of: url, rootPath: rootPath).lowercased()
-        let name = url.lastPathComponent.lowercased()
-        var keys = [relative, name]
-        if DocumentKind(url: url) == .markdown {
-            keys.append((relative as NSString).deletingPathExtension)
-            keys.append((name as NSString).deletingPathExtension)
+        let parts = relativePath(of: url, rootPath: rootPath).precomposedStringWithCanonicalMapping.lowercased().split(separator: "/").map(String.init)
+        let isMarkdown = DocumentKind(url: url) == .markdown
+        var keys: [String] = []
+        for start in parts.indices {
+            let suffix = parts[start...].joined(separator: "/")
+            keys.append(suffix)
+            if isMarkdown { keys.append((suffix as NSString).deletingPathExtension) }
         }
         return keys
     }

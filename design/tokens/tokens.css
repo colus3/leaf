@@ -1,0 +1,100 @@
+/* 자동 생성: design/tokens/build.mjs. 직접 고치지 말고 tokens.json을 수정한다. */
+:root {
+  --leaf-space-xs: 4px;
+  --leaf-space-sm: 8px;
+  --leaf-space-md: 12px;
+  --leaf-space-lg: 16px;
+  --leaf-space-xl: 24px;
+  --leaf-space-xxl: 32px;
+  --leaf-space-xxxl: 48px;
+  --leaf-radius-sm: 4px;
+  --leaf-radius-md: 6px;
+  --leaf-radius-lg: 8px;
+  --leaf-radius-xl: 12px;
+  --leaf-radius-pill: 999px;
+  --leaf-font-size-body: 17px;
+  --leaf-font-size-body-compact: 16px;
+  --leaf-font-size-ui: 14px;
+  --leaf-font-size-small: 12px;
+  --leaf-line-body: 1.75;
+  --leaf-line-u-i: 1.4;
+  --leaf-measure: 672px;
+  --leaf-sidebar-width: 260px;
+  --leaf-sidebar-min: 200px;
+  --leaf-sidebar-max: 400px;
+  --leaf-toolbar-height: 44px;
+  --leaf-row-height: 28px;
+  --leaf-row-height-touch: 44px;
+  --leaf-tap-target: 44px;
+  --leaf-font-family-body: -apple-system, BlinkMacSystemFont, "Segoe UI", "Apple SD Gothic Neo", "Pretendard", "Malgun Gothic", "Noto Sans CJK KR", "Noto Sans KR", "Helvetica Neue", sans-serif;
+  --leaf-font-family-mono: ui-monospace, "SF Mono", Menlo, Consolas, "D2Coding", "Noto Sans Mono CJK KR", monospace;
+  --leaf-bg: #fbfaf6;
+  --leaf-surface: #f1efe7;
+  --leaf-sidebar: #f3f1e9;
+  --leaf-fg: #22261f;
+  --leaf-muted: #6b7266;
+  --leaf-border: #e3e1d8;
+  --leaf-accent: #2f7d4a;
+  --leaf-accent-soft: #2f7d4a1f;
+  --leaf-on-accent: #ffffff;
+  --leaf-hover: #22261f0f;
+  --leaf-code-bg: #f3f1ea;
+  --leaf-mark: #f0c83c61;
+  --leaf-blue: #3b82c4;
+  --leaf-cyan: #1a9aa0;
+  --leaf-green: #2f9a55;
+  --leaf-yellow: #c79a12;
+  --leaf-orange: #d9772b;
+  --leaf-red: #d0473f;
+  --leaf-purple: #8a5cc7;
+  --leaf-gray: #8a8f86;
+  color-scheme: light dark;
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+  --leaf-bg: #1a1c19;
+  --leaf-surface: #23261f;
+  --leaf-sidebar: #171916;
+  --leaf-fg: #e4e6df;
+  --leaf-muted: #9aa195;
+  --leaf-border: #33372f;
+  --leaf-accent: #6cc68b;
+  --leaf-accent-soft: #6cc68b24;
+  --leaf-on-accent: #10170f;
+  --leaf-hover: #e4e6df14;
+  --leaf-code-bg: #22251f;
+  --leaf-mark: #e0b42847;
+  --leaf-blue: #3b82c4;
+  --leaf-cyan: #1a9aa0;
+  --leaf-green: #2f9a55;
+  --leaf-yellow: #c79a12;
+  --leaf-orange: #d9772b;
+  --leaf-red: #d0473f;
+  --leaf-purple: #8a5cc7;
+  --leaf-gray: #8a8f86;
+  }
+}
+:root[data-theme="light"] { color-scheme: light; }
+:root[data-theme="dark"] {
+  --leaf-bg: #1a1c19;
+  --leaf-surface: #23261f;
+  --leaf-sidebar: #171916;
+  --leaf-fg: #e4e6df;
+  --leaf-muted: #9aa195;
+  --leaf-border: #33372f;
+  --leaf-accent: #6cc68b;
+  --leaf-accent-soft: #6cc68b24;
+  --leaf-on-accent: #10170f;
+  --leaf-hover: #e4e6df14;
+  --leaf-code-bg: #22251f;
+  --leaf-mark: #e0b42847;
+  --leaf-blue: #3b82c4;
+  --leaf-cyan: #1a9aa0;
+  --leaf-green: #2f9a55;
+  --leaf-yellow: #c79a12;
+  --leaf-orange: #d9772b;
+  --leaf-red: #d0473f;
+  --leaf-purple: #8a5cc7;
+  --leaf-gray: #8a8f86;
+  color-scheme: dark;
+}

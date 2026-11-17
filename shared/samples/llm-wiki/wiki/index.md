@@ -11,6 +11,8 @@ Leaf 렌더러를 확인하기 위한 샘플 볼트입니다. LLM이 관리하�
 ## 개념
 - [[Transformer]] — 어텐션 기반 아키텍처
 - [[Attention#Scaled Dot-Product|스케일드 닷-프로덕트 어텐션]]
+- [[Syntax|문법 총정리]] — 지원 문법 전체
+- [[Typography|타이포그래피 확인]]
 - [[없는 문서]] — 아직 작성되지 않은 링크
 
 ## 자료

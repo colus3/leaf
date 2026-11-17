@@ -3,6 +3,7 @@ import SwiftUI
 struct SidebarView: View {
     @Environment(Workspace.self) private var workspace
     @State private var query = ""
+    @State private var contentHits: [SearchHit] = []
 
     var body: some View {
         List(selection: selection) {
@@ -11,15 +12,40 @@ struct SidebarView: View {
                     row(node)
                 }
             } else {
-                ForEach(searchResults) { node in
-                    row(node, showPath: true)
+                if !searchResults.isEmpty {
+                    Section("파일 이름") {
+                        ForEach(searchResults) { node in
+                            row(node, showPath: true)
+                        }
+                    }
+                }
+                if !contentHits.isEmpty {
+                    Section("본문") {
+                        ForEach(contentHits) { hit in
+                            hitRow(hit)
+                        }
+                    }
                 }
             }
         }
-        .searchable(text: $query, placement: .sidebar, prompt: "파일 이름 검색")
+        .scrollContentBackground(.hidden)
+        .background(LeafColor.sidebar)
+        .safeAreaInset(edge: .bottom, spacing: 0) { SyncStatusBar() }
+        .searchable(text: $query, placement: .sidebar, prompt: "파일 이름·본문 검색")
+        .task(id: query) {
+            // 입력이 멈춘 뒤에만 본문을 검색한다.
+            guard !query.isEmpty else { contentHits = []; return }
+            try? await Task.sleep(for: .milliseconds(200))
+            guard !Task.isCancelled else { return }
+            let texts = workspace.texts
+            let needle = query
+            contentHits = await Task.detached(priority: .userInitiated) {
+                VaultScanner.search(needle, texts: texts)
+            }.value
+        }
         .navigationTitle(workspace.rootURL?.lastPathComponent ?? "Leaf")
         .overlay {
-            if !query.isEmpty, searchResults.isEmpty {
+            if !query.isEmpty, searchResults.isEmpty, contentHits.isEmpty {
                 ContentUnavailableView.search(text: query)
             }
         }
@@ -40,23 +66,118 @@ struct SidebarView: View {
         workspace.files.filter { $0.name.localizedStandardContains(query) }
     }
 
+    /// 커밋 안 된 파일 경로 → 변경 종류 (사이드바 점 표시용)
+    private var changeKinds: [String: GitFileChange.Kind] {
+        Dictionary(workspace.sync.status?.changes.map { ($0.path, $0.kind) } ?? [], uniquingKeysWith: { first, _ in first })
+    }
+
+    private func changeColor(_ node: FileNode) -> Color? {
+        guard !node.isDirectory else { return nil }
+        switch changeKinds[workspace.relativePath(of: node.url)] {
+        case .added: return LeafColor.green
+        case .modified, .deleted: return LeafColor.yellow
+        case .conflicted: return LeafColor.red
+        case nil: return nil
+        }
+    }
+
     private func row(_ node: FileNode, showPath: Bool = false) -> some View {
         Label {
             VStack(alignment: .leading, spacing: 1) {
-                Text(node.kind == .markdown ? node.url.deletingPathExtension().lastPathComponent : node.name)
-                    .lineLimit(1)
+                HStack(spacing: LeafSpace.sm) {
+                    Text(node.kind == .markdown ? node.url.deletingPathExtension().lastPathComponent : node.name)
+                        .lineLimit(1)
+                    if let color = changeColor(node) {
+                        Circle().fill(color).frame(width: 6, height: 6)
+                    }
+                }
                 if showPath {
                     Text(workspace.relativePath(of: node.url.deletingLastPathComponent()))
                         .font(.caption)
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(LeafColor.muted)
                         .lineLimit(1)
                 }
             }
         } icon: {
             Image(systemName: node.kind.systemImage)
-                .foregroundStyle(node.isDirectory ? Color.accentColor : .secondary)
+                .foregroundStyle(node.isDirectory ? LeafColor.accent : LeafColor.muted)
         }
-        .foregroundStyle(node.kind.isViewable || node.isDirectory ? .primary : .secondary)
+        .foregroundStyle(node.kind.isViewable || node.isDirectory ? LeafColor.fg : LeafColor.muted)
+        .listRowBackground(node.url == workspace.selection ? LeafColor.accentSoft : Color.clear)
         .tag(node.url)
+    }
+
+    private func hitRow(_ hit: SearchHit) -> some View {
+        Label {
+            VStack(alignment: .leading, spacing: 1) {
+                Text(hit.url.deletingPathExtension().lastPathComponent).lineLimit(1)
+                Text(Self.highlighted(hit.snippet, query: query))
+                    .font(.caption).foregroundStyle(LeafColor.muted).lineLimit(2)
+            }
+        } icon: {
+            Image(systemName: "text.magnifyingglass").foregroundStyle(.secondary)
+        }
+        .tag(hit.url)
+    }
+
+    /// 일치 구간에 `mark` 배경을 입힌다.
+    static func highlighted(_ text: String, query: String) -> AttributedString {
+        var attributed = AttributedString(text)
+        let needle = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !needle.isEmpty else { return attributed }
+        var from = attributed.startIndex
+        while from < attributed.endIndex,
+              let range = attributed[from...].range(of: needle, options: [.caseInsensitive, .diacriticInsensitive]) {
+            attributed[range].backgroundColor = LeafColor.mark
+            attributed[range].foregroundColor = LeafColor.fg
+            from = range.upperBound
+        }
+        return attributed
+    }
+}
+
+/// 사이드바 하단의 git 상태 한 줄. 누르면 동기화 시트가 열린다.
+struct SyncStatusBar: View {
+    @Environment(Workspace.self) private var workspace
+
+    var body: some View {
+        let sync = workspace.sync
+        if sync.isRepository {
+            Button {
+                workspace.isSyncPresented = true
+            } label: {
+                HStack(spacing: LeafSpace.sm) {
+                    if let busy = sync.busyLabel {
+                        ProgressView().controlSize(.small)
+                        Text(busy)
+                    } else {
+                        let (color, text) = summary(sync)
+                        Circle().fill(color).frame(width: 8, height: 8)
+                        Text(text)
+                    }
+                    Spacer()
+                }
+                .font(.system(size: LeafSize.fontSizeSmall))
+                .foregroundStyle(LeafColor.muted)
+                .padding(.horizontal, LeafSpace.lg)
+                .frame(minHeight: LeafSize.rowHeight + LeafSpace.sm)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .background(LeafColor.sidebar)
+            .overlay(alignment: .top) { LeafColor.border.frame(height: 1) }
+        }
+    }
+
+    private func summary(_ sync: SyncModel) -> (Color, String) {
+        if sync.lastFailed, let message = sync.lastMessage {
+            return (LeafColor.red, "▲ " + message.prefix(24))
+        }
+        guard let status = sync.status else { return (LeafColor.gray, "상태 확인 중") }
+        if status.changes.contains(where: { $0.kind == .conflicted }) { return (LeafColor.red, "▲ 충돌") }
+        if !status.changes.isEmpty { return (LeafColor.yellow, "변경 \(status.changes.count)개") }
+        if let behind = status.behind, behind > 0 { return (LeafColor.accent, "↓ \(behind) pull 가능") }
+        if let ahead = status.ahead, ahead > 0 { return (LeafColor.accent, "↑ \(ahead) push 가능") }
+        return (LeafColor.green, "동기화됨")
     }
 }

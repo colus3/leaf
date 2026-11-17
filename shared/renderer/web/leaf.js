@@ -3,6 +3,18 @@
   'use strict';
 
   const LEAF = window.LEAF || { mode: 'markdown', source: '' };
+
+  // 플랫폼별 URL 차이(Windows WebView2의 http://leaf.localhost/... 등)를 흡수하는 설정.
+  // 앱이 window.LEAF 에 넣어 주면 그 값을 쓰고, 없으면 아래 기본값을 쓴다.
+  //   LEAF.wikilinkBase : [[위키링크]]·![[임베드]]가 만드는 URL의 접두어 (기본 'leaf://wikilink/')
+  //                       예) 경로 prefix 라우팅이면 '/wikilink/' 또는 'http://leaf.localhost/wikilink/'
+  //   LEAF.appBase      : 번들 파일(vendor/mermaid 등)의 접두어 (기본: leaf.js 자신이 있는 디렉토리)
+  // 이름 뒤에는 encodeURIComponent 한 문서 이름이 그대로 붙는다.
+  const WIKILINK_BASE = LEAF.wikilinkBase || 'leaf://wikilink/';
+  const APP_BASE = (LEAF.appBase ||
+    (document.currentScript && document.currentScript.src
+      ? document.currentScript.src.replace(/[^/]*$/, '')
+      : 'leaf://app/')).replace(/\/?$/, '/');
   const root = document.getElementById('leaf-doc');
 
   function escapeHTML(text) {
@@ -48,9 +60,9 @@
         if (embed && IMAGE_RE.test(page)) {
           const width = /^\d+$/.test(alias.trim()) ? ` width="${alias.trim()}"` : '';
           const token = state.push('html_inline', '', 0);
-          token.content = `<img src="leaf://wikilink/${encodeURIComponent(page)}" alt="${escapeHTML(page)}"${width}>`;
+          token.content = `<img src="${WIKILINK_BASE}${encodeURIComponent(page)}" alt="${escapeHTML(page)}"${width}>`;
         } else {
-          const href = page ? 'leaf://wikilink/' + encodeURIComponent(page) + anchor : anchor;
+          const href = page ? WIKILINK_BASE + encodeURIComponent(page) + anchor : anchor;
           const label = alias.trim() || (heading ? (page ? `${page} › ${heading}` : heading) : page);
           const open = state.push('link_open', 'a', 1);
           open.attrs = [['href', href], ['class', 'wikilink']];
@@ -58,6 +70,27 @@
           text.content = label;
           state.push('link_close', 'a', -1);
         }
+      }
+      state.pos = end + 2;
+      return true;
+    });
+  }
+
+  // ==형광펜== (Obsidian 문법) -> <mark>
+  function markPlugin(md) {
+    md.inline.ruler.before('emphasis', 'mark', function (state, silent) {
+      const src = state.src, start = state.pos;
+      if (src.charCodeAt(start) !== 0x3D || src.charCodeAt(start + 1) !== 0x3D) return false;
+      if (src.charCodeAt(start + 2) === 0x3D || /\s/.test(src.charAt(start + 2))) return false;
+      const end = src.indexOf('==', start + 2);
+      if (end < 0 || /\s/.test(src.charAt(end - 1))) return false;
+      if (!silent) {
+        state.push('mark_open', 'mark', 1);
+        const saveMax = state.posMax;
+        state.pos = start + 2; state.posMax = end;
+        state.md.inline.tokenize(state);
+        state.posMax = saveMax;
+        state.push('mark_close', 'mark', -1);
       }
       state.pos = end + 2;
       return true;
@@ -165,9 +198,10 @@
     if (!nodes.length) return;
     // mermaid는 3MB 이상이라 필요한 문서에서만 불러온다.
     const script = document.createElement('script');
-    script.src = 'leaf://app/vendor/mermaid.min.js';
+    script.src = APP_BASE + 'vendor/mermaid.min.js';
     script.onload = () => {
-      const dark = window.matchMedia('(prefers-color-scheme: dark)').matches;
+      const forced = document.documentElement.dataset.theme;
+      const dark = forced ? forced === 'dark' : window.matchMedia('(prefers-color-scheme: dark)').matches;
       window.mermaid.initialize({ startOnLoad: false, theme: dark ? 'dark' : 'default', securityLevel: 'strict' });
       window.mermaid.run({ nodes });
     };
@@ -193,6 +227,7 @@
   function renderMarkdown(source) {
     const md = window.markdownit({ html: true, linkify: true, typographer: false, highlight });
     md.use(wikilinkPlugin);
+    md.use(markPlugin);
     if (window.markdownitFootnote) md.use(window.markdownitFootnote);
     if (window.markdownitTaskLists) md.use(window.markdownitTaskLists, { enabled: false });
     if (window.texmath && window.katex) {

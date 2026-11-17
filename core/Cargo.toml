@@ -1,0 +1,13 @@
+[package]
+name = "leaf-core"
+version.workspace = true
+edition.workspace = true
+description = "Leaf 핵심 라이브러리: 볼트 스캔, 위키링크, 검색, git"
+
+[dependencies]
+unicode-normalization = "0.1"
+serde = { version = "1", features = ["derive"] }
+git2 = { version = "0.20", default-features = false, features = ["https"] }
+
+[dev-dependencies]
+tempfile = "3"

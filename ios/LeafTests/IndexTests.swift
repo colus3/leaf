@@ -1,0 +1,42 @@
+import Foundation
+import Testing
+@testable import Leaf
+
+struct IndexTests {
+    @Test func backlinksAndSearch() throws {
+        let root = FileManager.default.temporaryDirectory.appending(path: "leafidx-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: root.appending(path: "sub"), withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        try "# A\n[[B]] 와 [[sub/c#헤딩|별칭]]\n".write(to: root.appending(path: "a.md"), atomically: true, encoding: .utf8)
+        try "# B\n[A](a.md) 링크, 검색어 Needle\n".write(to: root.appending(path: "b.md"), atomically: true, encoding: .utf8)
+        try "# C\n".write(to: root.appending(path: "sub/c.md"), atomically: true, encoding: .utf8)
+
+        let resolved = root.resolvingSymlinksInPath()
+        let snapshot = VaultScanner.scan(root: resolved)
+        let b = snapshot.files.first { $0.name == "b.md" }!.url.standardizedFileURL
+        let a = snapshot.files.first { $0.name == "a.md" }!.url.standardizedFileURL
+        let c = snapshot.files.first { $0.name == "c.md" }!.url.standardizedFileURL
+        #expect(snapshot.backlinks[b]?.map(\.source.lastPathComponent) == ["a.md"])
+        #expect(snapshot.backlinks[c]?.count == 1)
+        #expect(snapshot.backlinks[a]?.map(\.source.lastPathComponent) == ["b.md"])
+        // 접미사 키: 경로 일부로도 해석, 코드 안 링크는 무시
+        #expect(VaultScanner.resolveWikilink("./Sub/C", in: snapshot.linkIndex)?.lastPathComponent == "c.md")
+        try "`[[A]]`\n```\n[[A]]\n```\n".write(to: root.appending(path: "code.md"), atomically: true, encoding: .utf8)
+        let again = VaultScanner.scan(root: resolved)
+        #expect(again.backlinks[a]?.map(\.source.lastPathComponent) == ["b.md"])
+        #expect(VaultScanner.search("needle", texts: snapshot.texts).map(\.url.lastPathComponent) == ["b.md"])
+    }
+
+    /// macOS는 파일명을 NFD로 저장한다. NFC로 쓴 위키링크도 찾아야 한다.
+    @Test func nfdFilenameResolvesFromNFCLink() throws {
+        let root = FileManager.default.temporaryDirectory.appending(path: "leafnfd-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let nfd = "한글문서".decomposedStringWithCanonicalMapping
+        let nfc = "한글문서".precomposedStringWithCanonicalMapping
+        try "# x\n".write(to: root.appending(path: nfd + ".md"), atomically: true, encoding: .utf8)
+        let snapshot = VaultScanner.scan(root: root.resolvingSymlinksInPath())
+        #expect(VaultScanner.resolveWikilink(nfc, in: snapshot.linkIndex) != nil)
+        #expect(VaultScanner.resolveWikilink(nfd, in: snapshot.linkIndex) != nil)
+    }
+}

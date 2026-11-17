@@ -1,0 +1,11 @@
+[package]
+name = "leaf-cli"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "leaf"
+path = "src/main.rs"
+
+[dependencies]
+leaf-core = { path = "../core" }
