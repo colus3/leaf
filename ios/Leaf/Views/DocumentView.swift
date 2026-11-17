@@ -2,6 +2,7 @@ import SwiftUI
 
 struct DocumentView: View {
     @Environment(Workspace.self) private var workspace
+    @Environment(\.horizontalSizeClass) private var sizeClass
     let fileURL: URL
 
     var body: some View {
@@ -44,7 +45,8 @@ struct DocumentView: View {
                 url: workspace.webURL(for: fileURL, fragment: workspace.fragment),
                 reloadToken: workspace.reloadToken
             )
-            .ignoresSafeArea(edges: .bottom)
+            // iPhone은 하단 탭이 떠 있으므로 웹뷰를 그 위에서 끝내 마지막 줄이 가려지지 않게 한다.
+            .ignoresSafeArea(edges: sizeClass == .compact ? [] : .bottom)
         }
     }
 }
