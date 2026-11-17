@@ -27,7 +27,7 @@
   --leaf-row-height-touch: 44px;
   --leaf-tap-target: 44px;
   --leaf-font-family-body: -apple-system, BlinkMacSystemFont, "Segoe UI", "Apple SD Gothic Neo", "Pretendard", "Malgun Gothic", "Noto Sans CJK KR", "Noto Sans KR", "Helvetica Neue", sans-serif;
-  --leaf-font-family-mono: ui-monospace, "SF Mono", Menlo, Consolas, "D2Coding", "Noto Sans Mono CJK KR", monospace;
+  --leaf-font-family-mono: ui-monospace, "SF Mono", Menlo, Consolas, "D2Coding", "Noto Sans Mono CJK KR", monospace, "Apple SD Gothic Neo", "Malgun Gothic", "Noto Sans CJK KR", sans-serif;
   --leaf-bg: #fbfaf6;
   --leaf-surface: #f1efe7;
   --leaf-sidebar: #f3f1e9;

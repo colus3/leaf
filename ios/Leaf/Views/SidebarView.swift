@@ -18,6 +18,7 @@ struct SidebarView: View {
                 OutlineGroup(workspace.tree, children: \.children) { node in
                     row(node)
                 }
+                .listRowBackground(Color.clear)
             } else {
                 if !searchResults.isEmpty {
                     Section("파일 이름") {
@@ -35,6 +36,7 @@ struct SidebarView: View {
                 }
             }
         }
+        .listStyle(.sidebar)
         .scrollContentBackground(.hidden)
         .background(LeafColor.sidebar)
         .safeAreaInset(edge: .bottom, spacing: 0) { SyncStatusBar() }

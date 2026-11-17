@@ -59,10 +59,23 @@ targets:
         GENERATE_INFOPLIST_FILE: YES
         PRODUCT_BUNDLE_IDENTIFIER: app.leaf.LeafTests
 
+  LeafUITests:
+    type: bundle.ui-testing
+    supportedDestinations: [iOS]
+    sources:
+      - path: LeafUITests
+    dependencies:
+      - target: Leaf
+    settings:
+      base:
+        GENERATE_INFOPLIST_FILE: YES
+        PRODUCT_BUNDLE_IDENTIFIER: app.leaf.LeafUITests
+        TEST_TARGET_NAME: Leaf
+
 schemes:
   Leaf:
     build:
       targets:
         Leaf: all
     test:
-      targets: [LeafTests]
+      targets: [LeafTests, LeafUITests]

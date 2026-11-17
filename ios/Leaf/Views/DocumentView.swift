@@ -7,6 +7,9 @@ struct DocumentView: View {
     var body: some View {
         content
             .navigationTitle(fileURL.deletingPathExtension().lastPathComponent)
+            #if os(iOS)
+            .navigationBarTitleDisplayMode(.inline)
+            #endif
             #if os(macOS)
             .navigationSubtitle(workspace.relativePath(of: fileURL.deletingLastPathComponent()))
             #endif

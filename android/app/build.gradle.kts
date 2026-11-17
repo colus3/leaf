@@ -49,4 +49,5 @@ dependencies {
         exclude(group = "org.slf4j")
     }
     implementation("org.slf4j:slf4j-nop:1.7.36")
+    testImplementation("junit:junit:4.13.2")
 }

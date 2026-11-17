@@ -6,7 +6,9 @@ import android.webkit.WebView
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.material3.*
+import androidx.compose.ui.graphics.Color
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
@@ -22,7 +24,8 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         seedSample()
         setContent {
-            MaterialTheme {
+            MaterialTheme(colorScheme = if (isSystemInDarkTheme()) darkColorScheme(primary = Color(0xFF6CC68B), onPrimary = Color(0xFF10170F), background = Color(0xFF1A1C19), surface = Color(0xFF23261F))
+                else lightColorScheme(primary = Color(0xFF2F7D4A), onPrimary = Color.White, background = Color(0xFFFBFAF6), surface = Color(0xFFF1EFE7))) { // design/tokens/tokens.json
                 var status by remember { mutableStateOf("") }
                 var url by remember { mutableStateOf("") }
                 var pat by remember { mutableStateOf("") }
@@ -38,15 +41,15 @@ class MainActivity : ComponentActivity() {
                             status = runCatching { block(); "$label 완료" }.getOrElse { "$label 실패: ${it.message}" }
                         }
                         Button({ run("clone") { vaultDir.deleteRecursively(); GitOps.clone(url, vaultDir, pat) } }) { Text("clone") }
-                        Button({ run("pull") { GitOps.pull(vaultDir, pat) } }) { Text("pull") }
+                        Button({ run("pull") { GitOps.pull(vaultDir, pat).let { r -> if (r != "up_to_date") status = "pull: $r" } } }) { Text("pull") }
                         Button({ run("commit+push") { GitOps.commitAll(vaultDir, "Leaf android", "Leaf", "leaf@example.com"); GitOps.push(vaultDir, pat) } }) { Text("push") }
                     }
                     Text(status, Modifier.padding(8.dp))
-                    AndroidView(Modifier.fillMaxSize(), factory = { c ->
+                    AndroidView(modifier = Modifier.fillMaxSize(), factory = { c ->
                         WebView(c).apply {
                             settings.javaScriptEnabled = true // HTML 스크립트 완벽 지원 요구
                             settings.allowFileAccess = false
-                            webViewClient = LeafWebClient(c) { vaultDir }
+                            webViewClient = LeafWebClient(c) { vaultDir }.also { it.refreshPages() }
                             loadUrl("${RenderPage.BASE}/vault/wiki/index.md")
                         }
                     })

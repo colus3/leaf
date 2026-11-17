@@ -35,6 +35,7 @@ enum VaultScanner {
 
     static func scan(root: URL) -> VaultSnapshot {
         var snapshot = VaultSnapshot()
+        let root = root.standardizedFileURL
         snapshot.tree = children(of: root, files: &snapshot.files)
 
         // 짧은 경로가 우선하도록 정렬 후 인덱싱 (같은 이름이면 루트에 가까운 파일이 이김)
@@ -206,7 +207,7 @@ enum VaultScanner {
         ) else { return [] }
 
         var nodes: [FileNode] = []
-        for url in urls {
+        for url in urls.map(\.standardizedFileURL) {
             let isDirectory = (try? url.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) ?? false
             if isDirectory {
                 guard !ignoredDirectories.contains(url.lastPathComponent) else { continue }

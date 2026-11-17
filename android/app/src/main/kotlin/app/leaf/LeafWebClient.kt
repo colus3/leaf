@@ -20,6 +20,12 @@ import java.io.File
  * (WebViewAssetLoader는 /app 용으로 쓸 수 있지만 vault 래핑이 필요해 직접 가로챈다.)
  */
 class LeafWebClient(private val ctx: Context, private val vault: () -> File?) : WebViewClient() {
+    /** window.LEAF.pages 로 넘길 볼트 상대경로 목록(없는 위키링크 표시용). */
+    fun refreshPages() {
+        val v = vault() ?: return
+        RenderPage.pages = v.walkTopDown().onEnter { it.name != ".git" }.filter { it.isFile }.map { it.relativeTo(v).path }.toList()
+    }
+
     private val textExt = setOf("md", "markdown", "txt", "json", "yaml", "yml", "csv", "log")
 
     override fun shouldInterceptRequest(view: WebView, req: WebResourceRequest): WebResourceResponse? {

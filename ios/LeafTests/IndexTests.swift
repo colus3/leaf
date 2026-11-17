@@ -40,3 +40,13 @@ struct IndexTests {
         #expect(VaultScanner.resolveWikilink(nfd, in: snapshot.linkIndex) != nil)
     }
 }
+
+struct SampleVaultTests {
+    @Test func sampleBacklinks() throws {
+        let root = URL(filePath: "/private/tmp/claude-501/-Users-colus3-Workspaces-study-leaf/3469b76a-5d20-4ec5-95fa-1c85f57518ff/scratchpad/vault", directoryHint: .isDirectory).resolvingSymlinksInPath()
+        let snapshot = VaultScanner.scan(root: root)
+        let t = snapshot.files.first { $0.name == "Transformer.md" }!.url
+        print("BL", snapshot.backlinks.keys.map(\.path), t.path, snapshot.texts.count)
+        #expect(!(snapshot.backlinks[t.standardizedFileURL] ?? []).isEmpty)
+    }
+}

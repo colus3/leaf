@@ -60,7 +60,9 @@
         if (embed && IMAGE_RE.test(page)) {
           const width = /^\d+$/.test(alias.trim()) ? ` width="${alias.trim()}"` : '';
           const token = state.push('html_inline', '', 0);
-          token.content = `<img src="${WIKILINK_BASE}${encodeURIComponent(page)}" alt="${escapeHTML(page)}"${width}>`;
+          // 너비 48px 이하는 글줄 안 아이콘으로 인라인, 그보다 크거나 너비가 없으면 블록으로 보여준다.
+          const small = width && Number(alias.trim()) <= 48;
+          token.content = `<img class="leaf-embed${small ? ' leaf-embed-inline' : ''}" src="${WIKILINK_BASE}${encodeURIComponent(page)}" alt="${escapeHTML(page)}"${width}>`;
         } else {
           const href = page ? WIKILINK_BASE + encodeURIComponent(page) + anchor : anchor;
           const label = alias.trim() || (heading ? (page ? `${page} › ${heading}` : heading) : page);
@@ -245,6 +247,27 @@
     });
   }
 
+  // innerHTML 로 넣은 <script>는 실행되지 않으므로 새 요소로 바꿔 치워 실행시킨다.
+  // 문서 순서를 지키기 위해 하나씩 차례로 처리하고, 외부 src 는 로드가 끝난 뒤 다음으로 넘어간다.
+  function activateScripts(container) {
+    const scripts = Array.from(container.querySelectorAll('script'));
+    (function next(i) {
+      if (i >= scripts.length) return;
+      const old = scripts[i];
+      const fresh = document.createElement('script');
+      for (const attr of old.attributes) fresh.setAttribute(attr.name, attr.value);
+      fresh.async = false;
+      fresh.textContent = old.textContent;
+      if (old.src) {
+        fresh.onload = fresh.onerror = () => next(i + 1);
+        old.replaceWith(fresh);
+      } else {
+        old.replaceWith(fresh);   // 인라인은 삽입 즉시 동기 실행된다
+        next(i + 1);
+      }
+    })(0);
+  }
+
   function scrollToHash() {
     if (!location.hash) return;
     const id = decodeURIComponent(location.hash.slice(1));
@@ -290,6 +313,7 @@
     assignHeadingIds(root);
     markMissingLinks(root);
     renderMermaid(root);
+    activateScripts(root);
   }
 
   function renderCode(source, lang) {

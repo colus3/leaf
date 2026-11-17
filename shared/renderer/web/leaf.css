@@ -11,7 +11,7 @@
   --mark: rgba(240, 200, 60, 0.38);
   --measure: 42rem;
   --font-body: -apple-system, BlinkMacSystemFont, "Segoe UI", "Apple SD Gothic Neo", "Pretendard", "Malgun Gothic", "Noto Sans CJK KR", "Noto Sans KR", "Helvetica Neue", sans-serif;
-  --font-mono: ui-monospace, "SF Mono", Menlo, Consolas, "D2Coding", "Noto Sans Mono CJK KR", monospace;
+  --font-mono: ui-monospace, "SF Mono", Menlo, Consolas, "D2Coding", "Noto Sans Mono CJK KR", monospace, "Apple SD Gothic Neo", "Malgun Gothic", "Noto Sans CJK KR", sans-serif;
   --blue: #3b82c4; --cyan: #1a9aa0; --green: #2f9a55; --yellow: #c79a12;
   --orange: #d9772b; --red: #d0473f; --purple: #8a5cc7; --gray: #8a8f86;
   color-scheme: light dark;
@@ -82,7 +82,10 @@ details > summary { cursor: pointer; }
 a.wikilink.missing { color: var(--muted); background: none; text-decoration: underline dotted; }
 a.wikilink { background: var(--accent-soft); border-radius: 4px; padding: 0 3px; }
 
-img, video { max-width: 100%; height: auto; border-radius: 6px; }
+img, video { max-width: 100%; height: auto; border-radius: 6px; vertical-align: middle; }
+/* ![[이미지]] 임베드: 기본은 블록(글줄 높이를 밀어 올리지 않게), 작은 아이콘만 인라인 */
+img.leaf-embed { display: block; margin: 0.6em 0; }
+img.leaf-embed.leaf-embed-inline { display: inline; margin: 0; vertical-align: -0.2em; }
 hr { border: none; border-top: 1px solid var(--border); margin: 2em 0; }
 ul, ol { padding-left: 1.6em; }
 li + li { margin-top: 0.2em; }
@@ -94,6 +97,7 @@ blockquote { margin-left: 0; padding: 0.2em 1em; color: var(--muted); border-lef
 
 code { font: 0.88em/1.5 var(--font-mono); background: var(--code-bg); padding: 0.15em 0.35em; border-radius: 4px; }
 pre { background: var(--code-bg); padding: 14px 16px; border-radius: 8px; overflow-x: auto; }
+pre, pre code { word-spacing: normal; letter-spacing: normal; font-variant-ligatures: none; }
 pre code, pre code.hljs { background: none; padding: 0; font-size: 0.85em; }
 pre.mermaid { background: none; text-align: center; }
 

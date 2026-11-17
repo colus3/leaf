@@ -149,6 +149,13 @@ fn shell<R: Runtime>(app: &AppHandle<R>, file: &Path, origin: &str, mode: &str, 
 <link rel="stylesheet" href="{app}/vendor/hljs/github.css" media="(prefers-color-scheme: light)">
 <link rel="stylesheet" href="{app}/vendor/hljs/github-dark.css" media="(prefers-color-scheme: dark)">
 <link rel="stylesheet" href="{app}/leaf.css">
+<style>
+/* macOS 오버레이 스크롤바는 iframe 안에서 위치 표시가 안 보일 수 있어, 항상 보이는 얇은 스크롤바를 쓴다. */
+html::-webkit-scrollbar {{ width: 12px; height: 12px; }}
+html::-webkit-scrollbar-track {{ background: transparent; }}
+html::-webkit-scrollbar-thumb {{ background: rgba(128,128,128,.4); border: 3px solid transparent; background-clip: padding-box; border-radius: 6px; }}
+html::-webkit-scrollbar-thumb:hover {{ background: rgba(128,128,128,.65); background-clip: padding-box; }}
+</style>
 </head>
 <body>
 <article id="leaf-doc" class="leaf-doc"></article>

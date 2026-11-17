@@ -752,16 +752,51 @@ window.addEventListener("keydown", (e) => {
   else if (e.key === "]") { e.preventDefault(); void goForward(); }
 });
 
-// 사이드바 폭 조절
+// 사이드바 폭 조절: pointer capture로 드래그하고, 드래그 중에는 iframe이 이벤트를 먹지 못하게 한다.
 {
+  const SIDEBAR_WIDTH_KEY = "leaf.sidebarWidth";
   const sidebar = $("sidebar");
-  $("sidebar-resizer").addEventListener("mousedown", (down) => {
+  const handle = $("sidebar-resizer");
+  const css = (name: string, fallback: number) =>
+    parseFloat(getComputedStyle(document.documentElement).getPropertyValue(name)) || fallback;
+  const defaultWidth = () => css("--leaf-sidebar-width", 260);
+  // 최소/최대는 토큰을 따르되, 좁은 창에서는 본문이 최소 320px은 남게 한다.
+  const clamp = (w: number) => {
+    const min = css("--leaf-sidebar-min", 200);
+    const max = Math.max(min, Math.min(css("--leaf-sidebar-max", 400), window.innerWidth - 320));
+    return Math.round(Math.min(max, Math.max(min, w)));
+  };
+  const apply = (w: number) => (sidebar.style.width = `${clamp(w)}px`);
+  const save = () => { try { localStorage.setItem(SIDEBAR_WIDTH_KEY, String(parseInt(sidebar.style.width))); } catch { /* 저장 실패는 무시 */ } };
+
+  const saved = Number(localStorage.getItem(SIDEBAR_WIDTH_KEY));
+  apply(saved > 0 ? saved : defaultWidth());
+
+  let raf = 0;
+  handle.addEventListener("pointerdown", (down) => {
+    if (down.button !== 0) return;
     down.preventDefault();
-    const move = (e: MouseEvent) => (sidebar.style.width = `${e.clientX}px`);
-    const up = () => { window.removeEventListener("mousemove", move); window.removeEventListener("mouseup", up); };
-    window.addEventListener("mousemove", move);
-    window.addEventListener("mouseup", up);
+    handle.setPointerCapture(down.pointerId);
+    document.body.classList.add("resizing");
+    const left = sidebar.getBoundingClientRect().left;
+    const move = (e: PointerEvent) => {
+      cancelAnimationFrame(raf);
+      raf = requestAnimationFrame(() => apply(e.clientX - left));
+    };
+    const up = () => {
+      handle.removeEventListener("pointermove", move);
+      handle.removeEventListener("pointerup", up);
+      handle.removeEventListener("pointercancel", up);
+      document.body.classList.remove("resizing");
+      save();
+    };
+    handle.addEventListener("pointermove", move);
+    handle.addEventListener("pointerup", up);
+    handle.addEventListener("pointercancel", up);
   });
+  handle.addEventListener("dblclick", () => { apply(defaultWidth()); save(); });
+  // 창 크기가 바뀌면 현재 폭을 다시 제한 범위에 맞춘다.
+  window.addEventListener("resize", () => apply(parseInt(sidebar.style.width) || defaultWidth()));
 }
 
 // 시작: 마지막으로 연 볼트를 다시 연다.

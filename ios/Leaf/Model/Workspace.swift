@@ -30,6 +30,9 @@ final class Workspace {
     /// git 동기화 상태와 동작
     let sync = SyncModel()
 
+    #if DEBUG
+    private var debugDocument: String?
+    #endif
     private let watcher = VaultWatcher()
     /// 방금 만든 새 문서와 초기 내용. 아무것도 쓰지 않고 떠나면 지운다.
     private var untouchedNewDocument: (url: URL, content: String)?
@@ -52,6 +55,13 @@ final class Workspace {
         // 개발용: `-LeafOpenVault <경로>` 실행 인자로 폴더를 바로 연다.
         if let path = UserDefaults.standard.string(forKey: "LeafOpenVault") {
             open(folder: URL(filePath: path, directoryHint: .isDirectory))
+            // 화면 점검용: -LeafOpenDoc <상대경로>, -LeafEdit YES, -LeafShowSync YES, -LeafShowBacklinks YES
+            let defaults = UserDefaults.standard
+            debugDocument = defaults.string(forKey: "LeafOpenDoc")
+            isEditing = defaults.bool(forKey: "LeafEdit")
+            isSyncPresented = defaults.bool(forKey: "LeafShowSync")
+            isBacklinksPresented = defaults.bool(forKey: "LeafShowBacklinks")
+            isSearchPresented = defaults.bool(forKey: "LeafShowSearch")
             return
         }
         #endif
@@ -65,7 +75,8 @@ final class Workspace {
         if url.startAccessingSecurityScopedResource() {
             scopedURL = url
         }
-        rootURL = url.resolvingSymlinksInPath()
+        // /private/var ↔ /var 같은 표기 차이로 경로 비교가 어긋나지 않게 항상 standardized 형태를 쓴다.
+        rootURL = url.resolvingSymlinksInPath().standardizedFileURL
         selection = nil
         fragment = nil
         backStack.removeAll()
@@ -94,6 +105,13 @@ final class Workspace {
                 selection = nil
                 isEditing = false
             }
+            #if DEBUG
+            if let doc = debugDocument, let url = fileURL(forVaultPath: doc) {
+                selection = url
+                fragment = UserDefaults.standard.string(forKey: "LeafOpenFragment")
+                debugDocument = nil
+            }
+            #endif
             if selectHome || selection == nil {
                 selection = selection ?? homeDocument()
             }

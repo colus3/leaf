@@ -6,11 +6,13 @@ struct ContentView: View {
     @State private var isCloneShown = false
     @Environment(\.horizontalSizeClass) private var sizeClass
     @State private var compactColumn: NavigationSplitViewColumn = .sidebar
+    @State private var columnVisibility: NavigationSplitViewVisibility = .automatic
+    @State private var isSearchSheetShown = false
 
     var body: some View {
         @Bindable var workspace = workspace
 
-        NavigationSplitView(preferredCompactColumn: $compactColumn) {
+        NavigationSplitView(columnVisibility: $columnVisibility, preferredCompactColumn: $compactColumn) {
             Group {
                 if workspace.rootURL == nil {
                     ContentUnavailableView {
@@ -72,7 +74,7 @@ struct ContentView: View {
                         .disabled(workspace.rootURL == nil)
                 }
                 // iPhone 하단 탭: 홈 · 검색 · 백링크 · 동기화
-                if sizeClass == .compact, workspace.rootURL != nil {
+                if sizeClass == .compact, workspace.rootURL != nil, !workspace.isEditing {
                     ToolbarItemGroup(placement: .bottomBar) {
                         tabButton("홈", systemImage: "house") {
                             if let home = workspace.homeURL { workspace.navigate(to: home) }
@@ -80,8 +82,7 @@ struct ContentView: View {
                         }
                         Spacer()
                         tabButton("검색", systemImage: "magnifyingglass") {
-                            compactColumn = .sidebar
-                            workspace.isSearchPresented = true
+                            isSearchSheetShown = true
                         }
                         Spacer()
                         tabButton("백링크", systemImage: "link") { workspace.isBacklinksPresented.toggle() }
@@ -95,6 +96,7 @@ struct ContentView: View {
         }
         .tint(LeafColor.accent)
         .sheet(isPresented: $isCloneShown) { CloneView() }
+        .sheet(isPresented: $isSearchSheetShown) { SearchView() }
         .sheet(isPresented: $workspace.isSyncPresented) { SyncView() }
         // 넓은 화면(iPad, Mac)에서는 오른쪽 패널, 좁은 화면(iPhone)에서는 시트로 보인다.
         .inspector(isPresented: $workspace.isBacklinksPresented) {
