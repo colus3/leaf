@@ -7,6 +7,7 @@ struct SyncView: View {
     @State private var username = ""
     @State private var token = ""
     @State private var loadedHost: String?
+    @FocusState private var isTokenFocused: Bool
 
     var body: some View {
         let sync = workspace.sync
@@ -20,6 +21,7 @@ struct SyncView: View {
                     )
                 } else if let status = sync.status {
                     statusSection(status)
+                    problemSection(sync)
                     changesSection(status)
                     commitSection(sync)
                     authSection(sync)
@@ -68,6 +70,42 @@ struct SyncView: View {
                 Label(message, systemImage: sync.lastFailed ? "exclamationmark.triangle" : "checkmark.circle")
                     .foregroundStyle(sync.lastFailed ? LeafColor.red : LeafColor.green)
                     .font(.callout)
+                if sync.lastFailed, sync.problemKind == .authentication {
+                    Button("토큰 다시 입력") { isTokenFocused = true }
+                        .buttonStyle(.bordered)
+                } else if sync.lastFailed, sync.problemKind == .network {
+                    Button("다시 시도") { sync.pull() }
+                        .buttonStyle(.bordered)
+                        .disabled(sync.isBusy)
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func problemSection(_ sync: SyncModel) -> some View {
+        if !sync.problemFiles.isEmpty {
+            let isConflict = sync.problemKind == .conflict
+            Section {
+                ForEach(sync.problemFiles, id: \.self) { path in
+                    HStack {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .foregroundStyle(isConflict ? LeafColor.red : LeafColor.orange)
+                        Text(path).font(.callout).lineLimit(1).truncationMode(.middle)
+                        Spacer()
+                        if let url = workspace.fileURL(forVaultPath: path) {
+                            Button("열기") {
+                                workspace.navigate(to: url)
+                                dismiss()
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                        }
+                    }
+                }
+            } header: {
+                Text(isConflict ? "충돌 \(sync.problemFiles.count)개: 직접 해결해야 합니다." : "겹치는 파일 \(sync.problemFiles.count)개")
+                    .foregroundStyle(isConflict ? LeafColor.red : LeafColor.orange)
             }
         }
     }
@@ -93,7 +131,7 @@ struct SyncView: View {
     private func commitSection(_ sync: SyncModel) -> some View {
         @Bindable var sync = sync
         return Section("커밋") {
-            TextField("커밋 메시지", text: $sync.commitMessage, axis: .vertical)
+            TextField(sync.defaultCommitMessage, text: $sync.commitMessage, axis: .vertical)
                 .lineLimit(1...4)
             Button {
                 sync.commitAndPush()
@@ -117,6 +155,7 @@ struct SyncView: View {
                 .textInputAutocapitalization(.never)
                 #endif
             SecureField("Personal Access Token", text: $token)
+                .focused($isTokenFocused)
                 .textContentType(.password)
             Button("Keychain에 저장") {
                 sync.saveCredentials(GitCredentials(username: username, token: token))

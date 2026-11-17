@@ -11,6 +11,9 @@ final class SyncModel {
     /// 마지막 동작의 결과 메시지 (성공/실패 표시용)
     private(set) var lastMessage: String?
     private(set) var lastFailed = false
+    /// 마지막 pull에서 충돌했거나 로컬 변경과 겹친 파일
+    private(set) var problemFiles: [String] = []
+    private(set) var problemKind: GitError.Kind?
 
     var commitMessage = ""
     var authorName: String { didSet { UserDefaults.standard.set(authorName, forKey: "gitAuthorName") } }
@@ -20,6 +23,13 @@ final class SyncModel {
     @ObservationIgnored var onFilesChanged: (() -> Void)?
 
     private var root: URL?
+
+    /// 메시지를 비워 두면 쓰는 기본값: "Update <파일명>" 또는 "Update N files"
+    var defaultCommitMessage: String {
+        guard let changes = status?.changes, !changes.isEmpty else { return "Update" }
+        if changes.count == 1 { return "Update " + (changes[0].path as NSString).lastPathComponent }
+        return "Update \(changes.count) files"
+    }
 
     var isBusy: Bool { busyLabel != nil }
 
@@ -79,9 +89,13 @@ final class SyncModel {
     func pull() {
         guard let root, !isBusy else { return }
         let credentials = credentials
+        let identity = GitIdentity(name: authorName, email: authorEmail)
         run("pull 중…") {
-            let result = try LeafGit.pull(at: root, credentials: credentials)
-            return result == .upToDate ? "이미 최신입니다." : "원격 변경을 가져왔습니다."
+            switch try LeafGit.pull(at: root, credentials: credentials, identity: identity) {
+            case .upToDate: return "이미 최신입니다."
+            case .fastForwarded(let n): return "\(n)개 파일을 가져왔습니다."
+            case .merged(let n): return "원격 변경을 병합했습니다. (\(n)개 파일)"
+            }
         }
     }
 
@@ -89,13 +103,9 @@ final class SyncModel {
         guard let root, !isBusy else { return }
         let credentials = credentials
         let identity = GitIdentity(name: authorName, email: authorEmail)
-        let message = commitMessage.trimmingCharacters(in: .whitespacesAndNewlines)
+        let typed = commitMessage.trimmingCharacters(in: .whitespacesAndNewlines)
+        let message = typed.isEmpty ? defaultCommitMessage : typed
         let hasChanges = !(status?.isClean ?? true)
-        guard !message.isEmpty || !hasChanges else {
-            lastMessage = "커밋 메시지를 입력하세요."
-            lastFailed = true
-            return
-        }
         run("commit · push 중…") {
             if hasChanges {
                 try LeafGit.commitAll(at: root, message: message, identity: identity)
@@ -108,12 +118,8 @@ final class SyncModel {
     func commitOnly() {
         guard let root, !isBusy else { return }
         let identity = GitIdentity(name: authorName, email: authorEmail)
-        let message = commitMessage.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !message.isEmpty else {
-            lastMessage = "커밋 메시지를 입력하세요."
-            lastFailed = true
-            return
-        }
+        let typed = commitMessage.trimmingCharacters(in: .whitespacesAndNewlines)
+        let message = typed.isEmpty ? defaultCommitMessage : typed
         run("commit 중…") {
             try LeafGit.commitAll(at: root, message: message, identity: identity)
             return "commit했습니다."
@@ -127,6 +133,8 @@ final class SyncModel {
     ) {
         busyLabel = label
         lastMessage = nil
+        problemFiles = []
+        problemKind = nil
         Task {
             let outcome = await Task.detached(priority: .userInitiated) { () -> Result<String, GitError> in
                 do { return .success(try work()) }
@@ -142,6 +150,8 @@ final class SyncModel {
             case .failure(let error):
                 lastMessage = error.message
                 lastFailed = true
+                problemFiles = error.files
+                problemKind = error.kind
             }
             refresh()
             onFilesChanged?()

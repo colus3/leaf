@@ -5,18 +5,25 @@ struct GitError: Error, LocalizedError, Sendable {
     enum Kind: Sendable {
         case generic
         case authentication
+        /// DNS 실패, 연결 거부, 타임아웃, TLS, 오프라인
+        case network
         case conflict
         case nothingToCommit
+        /// 커밋 안 된 로컬 변경이 pull로 바뀔 파일과 겹침
+        case localChanges
     }
 
     let kind: Kind
     let message: String
+    /// 충돌 또는 겹치는 파일의 상대경로 (없으면 빈 배열)
+    let files: [String]
 
     var errorDescription: String? { message }
 
-    init(_ message: String, kind: Kind = .generic) {
+    init(_ message: String, kind: Kind = .generic, files: [String] = []) {
         self.message = message
         self.kind = kind
+        self.files = files
     }
 }
 
@@ -64,7 +71,9 @@ struct GitStatus: Sendable, Equatable {
     var isClean: Bool { changes.isEmpty }
 }
 
-enum GitPullResult: Sendable {
+enum GitPullResult: Sendable, Equatable {
     case upToDate
-    case fastForwarded
+    case fastForwarded(files: Int)
+    /// 갈라진 이력을 병합 커밋으로 합침
+    case merged(files: Int)
 }

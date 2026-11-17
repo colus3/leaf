@@ -6,6 +6,9 @@ use std::fmt;
 pub struct LeafError {
     pub kind: ErrorKind,
     pub message: String,
+    /// 충돌 또는 로컬 변경과 겹치는 파일 목록 (상대경로). 해당 없으면 빈 목록.
+    #[serde(default)]
+    pub files: Vec<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -17,10 +20,14 @@ pub enum ErrorKind {
     InvalidPath,
     /// git 일반 오류
     Git,
-    /// 인증 실패 (토큰 만료/권한 없음)
+    /// 인증 실패 (401/403, 토큰 만료/권한 없음) -> 앱은 토큰 재입력을 안내
     Auth,
-    /// fast-forward 불가: 로컬과 원격이 갈라졌거나 충돌
+    /// 원격에 연결하지 못함 (오프라인, DNS, 연결 거부, 타임아웃, TLS)
+    Network,
+    /// 병합 충돌 (`files` 에 충돌 파일, 작업 트리는 pull 전 상태 그대로)
     Conflict,
+    /// 커밋되지 않은 로컬 변경이 pull 이 건드릴 파일과 겹침 (먼저 commit 하거나 변경을 버릴 것)
+    LocalChanges,
     /// 커밋할 변경 없음
     NothingToCommit,
 }
@@ -29,7 +36,14 @@ pub type Result<T> = std::result::Result<T, LeafError>;
 
 impl LeafError {
     pub fn new(kind: ErrorKind, message: impl Into<String>) -> Self {
-        Self { kind, message: message.into() }
+        Self { kind, message: message.into(), files: Vec::new() }
+    }
+}
+
+impl LeafError {
+    pub fn with_files(mut self, files: Vec<String>) -> Self {
+        self.files = files;
+        self
     }
 }
 
@@ -48,11 +62,35 @@ impl From<std::io::Error> for LeafError {
 
 impl From<git2::Error> for LeafError {
     fn from(e: git2::Error) -> Self {
-        let kind = if e.class() == git2::ErrorClass::Http || e.code() == git2::ErrorCode::Auth {
-            ErrorKind::Auth
-        } else {
-            ErrorKind::Git
-        };
-        Self::new(kind, e.message().to_string())
+        Self::new(classify_git(&e), e.message().to_string())
     }
+}
+
+/// libgit2 오류를 Auth / Network / Git 으로 나눈다.
+fn classify_git(e: &git2::Error) -> ErrorKind {
+    use git2::{ErrorClass as C, ErrorCode as K};
+    let msg = e.message().to_lowercase();
+    if e.code() == K::Auth
+        || msg.contains("401")
+        || msg.contains("403")
+        || msg.contains("authentication")
+        || msg.contains("authorization")
+        || msg.contains("인증 실패")
+    {
+        return ErrorKind::Auth;
+    }
+    if e.code() == K::Certificate || matches!(e.class(), C::Net | C::Ssl) {
+        return ErrorKind::Network;
+    }
+    // 저장소 없음(404)은 연결 문제가 아니다
+    if msg.contains("404") {
+        return ErrorKind::Git;
+    }
+    let looks_network = ["resolve", "connect", "timed out", "timeout", "network", "unreachable", "offline", "refused", "reset by peer", "ssl", "tls", "certificate"]
+        .iter()
+        .any(|k| msg.contains(k));
+    if matches!(e.class(), C::Http) || (matches!(e.class(), C::Os) && looks_network) || looks_network {
+        return ErrorKind::Network;
+    }
+    ErrorKind::Git
 }

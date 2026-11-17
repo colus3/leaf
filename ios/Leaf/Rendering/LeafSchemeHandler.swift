@@ -59,7 +59,7 @@ final class LeafSchemeHandler: NSObject, WKURLSchemeHandler {
             guard let data = try? Data(contentsOf: file) else { return notFound(file.path) }
             let source = String(decoding: data, as: UTF8.self)
             let mode: RenderPage.Mode = if case .text(let language) = kind { .code(language: language) } else { .markdown }
-            let html = RenderPage.html(source: source, mode: mode, title: file.lastPathComponent)
+            let html = RenderPage.html(source: source, mode: mode, title: file.lastPathComponent, pages: workspace?.pagePaths ?? [])
             return (200, Data(html.utf8), "text/html; charset=utf-8")
         default:
             return serveRaw(file)

@@ -34,9 +34,9 @@ struct GitTests {
         try LeafGit.commitAll(at: a, message: "second", identity: identity)
         try LeafGit.push(at: a, credentials: nil)
 
-        #expect(try LeafGit.pull(at: b, credentials: nil) == .fastForwarded)
+        #expect(try LeafGit.pull(at: b, credentials: nil, identity: identity) == .fastForwarded(files: 1))
         #expect(try String(contentsOf: b.appending(path: "index.md"), encoding: .utf8) == "# hi 2\n")
-        #expect(try LeafGit.pull(at: b, credentials: nil) == .upToDate)
+        #expect(try LeafGit.pull(at: b, credentials: nil, identity: identity) == .upToDate)
 
         // 갈라진 경우: b와 a가 각각 커밋
         try "b\n".write(to: b.appending(path: "b.md"), atomically: true, encoding: .utf8)
@@ -44,6 +44,42 @@ struct GitTests {
         try "a\n".write(to: a.appending(path: "a.md"), atomically: true, encoding: .utf8)
         try LeafGit.commitAll(at: a, message: "a", identity: identity)
         try LeafGit.push(at: a, credentials: nil)
-        #expect(throws: GitError.self) { try LeafGit.pull(at: b, credentials: nil) }
+        // 서로 다른 파일을 바꿨으므로 병합 커밋이 만들어진다.
+        #expect(try LeafGit.pull(at: b, credentials: nil, identity: identity) == .merged(files: 1))
+        #expect(FileManager.default.fileExists(atPath: b.appending(path: "a.md").path))
+        try LeafGit.push(at: b, credentials: nil)
+
+        // 같은 파일의 같은 줄을 바꾸면 충돌: 작업 트리는 그대로, 충돌 파일 목록이 에러에 담긴다.
+        _ = try LeafGit.pull(at: a, credentials: nil, identity: identity)
+        try "from a\n".write(to: a.appending(path: "index.md"), atomically: true, encoding: .utf8)
+        try LeafGit.commitAll(at: a, message: "a2", identity: identity)
+        try "from b\n".write(to: b.appending(path: "index.md"), atomically: true, encoding: .utf8)
+        try LeafGit.commitAll(at: b, message: "b2", identity: identity)
+        try LeafGit.push(at: a, credentials: nil)
+        do {
+            _ = try LeafGit.pull(at: b, credentials: nil, identity: identity)
+            Issue.record("충돌이 나야 한다")
+        } catch let error as GitError {
+            #expect(error.kind == .conflict)
+            #expect(error.files == ["index.md"])
+        }
+        #expect(try String(contentsOf: b.appending(path: "index.md"), encoding: .utf8) == "from b\n")
+
+        // 커밋 안 된 로컬 변경이 겹치면 local_changes
+        let c = base.appending(path: "c")
+        try LeafGit.clone(url: bare.path, to: c, credentials: nil)
+        try "a edit\n".write(to: a.appending(path: "a.md"), atomically: true, encoding: .utf8)
+        try LeafGit.commitAll(at: a, message: "a3", identity: identity)
+        try LeafGit.push(at: a, credentials: nil)
+        try "c local\n".write(to: c.appending(path: "a.md"), atomically: true, encoding: .utf8)
+        do {
+            _ = try LeafGit.pull(at: c, credentials: nil, identity: identity)
+            Issue.record("local_changes가 나야 한다")
+        } catch let error as GitError {
+            #expect(error.kind == .localChanges)
+            #expect(error.files == ["a.md"])
+        }
+        #expect(try String(contentsOf: c.appending(path: "a.md"), encoding: .utf8) == "c local\n")
+
     }
 }

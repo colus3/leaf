@@ -72,7 +72,91 @@ fn git_commit_status_pull_충돌() {
     std::fs::write(a.join("z.md"), "a\n").unwrap();
     git::commit_all(&a, "a", Some(("t", "t@t"))).unwrap();
     git::push(&a, None).unwrap();
-    assert_eq!(git::pull(&b, None).unwrap_err().kind, ErrorKind::Conflict);
+    assert_eq!(git::pull(&b, None).unwrap(), git::PullOutcome::Merged);
+    assert!(b.join("y.md").exists() && b.join("z.md").exists());
+    assert!(git::status(&b).unwrap().entries.is_empty());
+    git::push(&b, None).unwrap();
+}
+
+/// origin 과 두 작업 폴더(a, b)를 만들고 x.md/y.md 를 커밋·push 해 둔 상태
+fn two_clones() -> (tempfile::TempDir, std::path::PathBuf, std::path::PathBuf) {
+    let tmp = tempfile::tempdir().unwrap();
+    let origin = tmp.path().join("origin.git");
+    git2::Repository::init_bare(&origin).unwrap();
+    let url = origin.to_str().unwrap().to_string();
+    let a = tmp.path().join("a");
+    git2::Repository::clone(&url, &a).unwrap();
+    std::fs::write(a.join("x.md"), "1\n2\n3\n").unwrap();
+    std::fs::write(a.join("y.md"), "y\n").unwrap();
+    git::commit_all(&a, "init", Some(("t", "t@t"))).unwrap();
+    git::push(&a, None).unwrap();
+    let b = tmp.path().join("b");
+    git::clone(&url, &b, None).unwrap();
+    (tmp, a, b)
+}
+
+fn commit_push(dir: &std::path::Path, file: &str, content: &str) {
+    std::fs::write(dir.join(file), content).unwrap();
+    git::commit_all(dir, "c", Some(("t", "t@t"))).unwrap();
+    git::push(dir, None).unwrap();
+}
+
+#[test]
+fn pull_같은_파일_다른_곳_수정은_자동_병합() {
+    let (_t, a, b) = two_clones();
+    commit_push(&a, "x.md", "1\n2\n3\nA\n");
+    std::fs::write(b.join("x.md"), "B\n1\n2\n3\n").unwrap();
+    git::commit_all(&b, "b", Some(("t", "t@t"))).unwrap();
+    assert_eq!(git::pull(&b, None).unwrap(), git::PullOutcome::Merged);
+    assert_eq!(std::fs::read_to_string(b.join("x.md")).unwrap(), "B\n1\n2\n3\nA\n");
+    let repo = git2::Repository::open(&b).unwrap();
+    let head = repo.head().unwrap().peel_to_commit().unwrap();
+    assert_eq!(head.parent_count(), 2);
+    assert!(head.message().unwrap().starts_with("Merge remote-tracking branch 'origin/"));
+}
+
+#[test]
+fn pull_충돌은_목록을_주고_작업트리를_그대로_둔다() {
+    let (_t, a, b) = two_clones();
+    commit_push(&a, "x.md", "A\n2\n3\n");
+    std::fs::write(b.join("x.md"), "B\n2\n3\n").unwrap();
+    git::commit_all(&b, "b", Some(("t", "t@t"))).unwrap();
+    let before = git2::Repository::open(&b).unwrap().head().unwrap().target().unwrap();
+    let e = git::pull(&b, None).unwrap_err();
+    assert_eq!(e.kind, ErrorKind::Conflict);
+    assert_eq!(e.files, vec!["x.md".to_string()]);
+    assert_eq!(std::fs::read_to_string(b.join("x.md")).unwrap(), "B\n2\n3\n");
+    assert_eq!(git2::Repository::open(&b).unwrap().head().unwrap().target().unwrap(), before);
+    assert!(git::status(&b).unwrap().entries.is_empty());
+}
+
+#[test]
+fn pull_로컬_변경이_겹치면_에러_안_겹치면_통과() {
+    let (_t, a, b) = two_clones();
+    commit_push(&a, "x.md", "1\n2\n3\nA\n");
+    // 겹침 (fast-forward)
+    std::fs::write(b.join("x.md"), "dirty\n").unwrap();
+    let e = git::pull(&b, None).unwrap_err();
+    assert_eq!(e.kind, ErrorKind::LocalChanges);
+    assert_eq!(e.files, vec!["x.md".to_string()]);
+    assert_eq!(std::fs::read_to_string(b.join("x.md")).unwrap(), "dirty\n");
+    // 안 겹침: y.md 만 로컬 수정 -> fast-forward 가능
+    std::fs::write(b.join("x.md"), "1\n2\n3\n").unwrap();
+    std::fs::write(b.join("y.md"), "local\n").unwrap();
+    assert_eq!(git::pull(&b, None).unwrap(), git::PullOutcome::FastForwarded);
+    assert_eq!(std::fs::read_to_string(b.join("y.md")).unwrap(), "local\n");
+}
+
+#[test]
+fn pull_갈라진_상태에서도_로컬_변경_겹침은_에러() {
+    let (_t, a, b) = two_clones();
+    commit_push(&a, "x.md", "1\n2\n3\nA\n");
+    std::fs::write(b.join("z.md"), "z\n").unwrap();
+    git::commit_all(&b, "b", Some(("t", "t@t"))).unwrap();
+    std::fs::write(b.join("x.md"), "dirty\n").unwrap();
+    let e = git::pull(&b, None).unwrap_err();
+    assert_eq!(e.kind, ErrorKind::LocalChanges);
+    assert_eq!(e.files, vec!["x.md".to_string()]);
 }
 
 fn mk(files: &[(&str, &str)]) -> (tempfile::TempDir, Vault) {
@@ -149,4 +233,39 @@ fn 제목_추출() {
     let v = sample();
     assert!(v.titles().len() >= 2);
     assert!(v.search("transformer", 20).iter().any(|h| h.title.is_some()));
+}
+
+#[test]
+fn 파일_삭제와_이름바꾸기() {
+    let (d, mut v) = mk(&[("a.md", "x"), ("dir/b.md", "y")]);
+    assert!(v.delete_file("../a.md").is_err());
+    assert!(v.delete_file("").is_err());
+    assert!(v.delete_file("dir").is_err(), "폴더는 거부");
+    assert!(v.delete_file("없음.md").is_err());
+    v.delete_file("a.md").unwrap();
+    assert!(!d.path().join("a.md").exists());
+    assert!(v.rename("dir/b.md", "../c.md").is_err());
+    assert!(v.rename("dir/b.md", "dir/b.md").is_err(), "대상이 있으면 거부");
+    v.rename("dir/b.md", "new/dir/c.md").unwrap();
+    v.refresh().unwrap();
+    assert_eq!(v.resolve_wikilink("c").as_deref(), Some("new/dir/c.md"));
+    assert!(v.resolve_wikilink("a").is_none());
+}
+
+#[test]
+fn git_오류_구분() {
+    use git2::{Error, ErrorClass as C, ErrorCode as K};
+    let kind = |e: Error| leaf_core::LeafError::from(e).kind;
+    assert_eq!(kind(Error::new(K::Auth, C::Http, "authentication required")), ErrorKind::Auth);
+    assert_eq!(kind(Error::new(K::GenericError, C::Http, "unexpected http status code: 403")), ErrorKind::Auth);
+    assert_eq!(kind(Error::new(K::GenericError, C::Http, "unexpected http status code: 401")), ErrorKind::Auth);
+    assert_eq!(kind(Error::new(K::GenericError, C::Net, "failed to resolve address for github.com")), ErrorKind::Network);
+    assert_eq!(kind(Error::new(K::GenericError, C::Os, "failed to connect to host: Connection refused")), ErrorKind::Network);
+    assert_eq!(kind(Error::new(K::GenericError, C::Http, "unexpected http status code: 404")), ErrorKind::Git);
+    assert_eq!(kind(Error::new(K::NotFound, C::Reference, "reference not found")), ErrorKind::Git);
+
+    // 실제 연결 거부 (닫힌 포트)
+    let tmp = tempfile::tempdir().unwrap();
+    let e = git::clone("http://127.0.0.1:1/x.git", tmp.path().join("c"), None).unwrap_err();
+    assert_eq!(e.kind, ErrorKind::Network, "{e}");
 }

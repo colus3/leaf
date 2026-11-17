@@ -66,6 +66,7 @@
           const label = alias.trim() || (heading ? (page ? `${page} › ${heading}` : heading) : page);
           const open = state.push('link_open', 'a', 1);
           open.attrs = [['href', href], ['class', 'wikilink']];
+          if (page) open.attrs.push(['data-page', page]);
           const text = state.push('text', '', 0);
           text.content = label;
           state.push('link_close', 'a', -1);
@@ -208,6 +209,42 @@
     document.head.appendChild(script);
   }
 
+  // 존재하지 않는 문서로 가는 위키링크에 .missing 을 붙인다.
+  // 앱이 볼트의 파일 목록을 LEAF.pages(상대경로 배열, 확장자 포함 가능)로 주거나
+  // LEAF.exists(name) -> boolean 함수를 주면 동작하고, 둘 다 없으면 아무것도 하지 않는다.
+  function markMissingLinks(container) {
+    // 규칙은 core/README.md 의 "위키링크" 절과 같다 (바꿀 때는 둘을 같이 고친다).
+    // 키 = '#헤딩' 제거 -> 앞뒤 공백, 앞쪽 './' '/' 제거 -> NFC -> 소문자.
+    const key = n => {
+      let k = String(n).split('#')[0].trim();
+      while (/^(\.\/|\/)/.test(k)) k = k.replace(/^(\.\/|\/)/, '').trim();
+      return k.normalize('NFC').toLowerCase();
+    };
+    const isMarkdown = p => /\.(md|markdown)$/i.test(p);
+    let exists = typeof LEAF.exists === 'function' ? LEAF.exists : null;
+    if (!exists && Array.isArray(LEAF.pages)) {
+      const set = new Set();
+      for (const file of LEAF.pages) {
+        const full = key(file);
+        const parts = full.split('/');
+        for (let i = 0; i < parts.length; i++) {      // 경로의 모든 접미사 (/ 경계)
+          const suffix = parts.slice(i).join('/');
+          set.add(suffix);
+          // markdown 만 확장자 없는 형태도 키. 그 밖의 파일은 확장자를 써야 한다.
+          if (isMarkdown(suffix)) set.add(suffix.replace(/\.(md|markdown)$/, ''));
+        }
+      }
+      // 조회: 키, 없으면 키 + '.md'
+      exists = name => { const k = key(name); return set.has(k) || set.has(k + '.md'); };
+    }
+    if (!exists) return;
+    container.querySelectorAll('a.wikilink[data-page]').forEach(a => {
+      let ok = true;
+      try { ok = !!exists(a.dataset.page); } catch (_) {}
+      a.classList.toggle('missing', !ok);
+    });
+  }
+
   function scrollToHash() {
     if (!location.hash) return;
     const id = decodeURIComponent(location.hash.slice(1));
@@ -251,6 +288,7 @@
 
     renderCallouts(root);
     assignHeadingIds(root);
+    markMissingLinks(root);
     renderMermaid(root);
   }
 

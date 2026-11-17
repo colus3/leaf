@@ -15,6 +15,11 @@ final class Workspace {
     private(set) var reloadToken = 0
     var isImporterPresented = false
     var isSyncPresented = false
+    var isBacklinksPresented = false
+    /// iPhone 하단 탭의 검색: 사이드바로 가서 검색창을 연다.
+    var isSearchPresented = false
+    /// 없는 위키링크를 눌렀을 때 새 문서를 만들지 묻는 요청
+    var newDocumentRequest: NewDocumentRequest?
     var errorMessage: String?
     /// 편집 모드 (markdown/텍스트 파일에만 적용)
     var isEditing = false
@@ -25,6 +30,9 @@ final class Workspace {
     /// git 동기화 상태와 동작
     let sync = SyncModel()
 
+    private let watcher = VaultWatcher()
+    /// 방금 만든 새 문서와 초기 내용. 아무것도 쓰지 않고 떠나면 지운다.
+    private var untouchedNewDocument: (url: URL, content: String)?
     private var linkIndex: [String: URL] = [:]
     private(set) var texts: [URL: String] = [:]
     private var backStack: [URL] = []
@@ -39,6 +47,7 @@ final class Workspace {
 
     init() {
         sync.onFilesChanged = { [weak self] in self?.rescan() }
+        watcher.onChange = { [weak self] in self?.rescan() }
         #if DEBUG
         // 개발용: `-LeafOpenVault <경로>` 실행 인자로 폴더를 바로 연다.
         if let path = UserDefaults.standard.string(forKey: "LeafOpenVault") {
@@ -79,8 +88,9 @@ final class Workspace {
             linkIndex = snapshot.linkIndex
             texts = snapshot.texts
             backlinks = snapshot.backlinks
+            watcher.update(directories: [root] + Self.directories(in: snapshot.tree), file: selection)
             // pull 등으로 열려 있던 문서가 사라졌으면 홈으로 돌아간다.
-            if let current = selection, !FileManager.default.fileExists(atPath: current.path) {
+            if let current = selection, !isEditing, !FileManager.default.fileExists(atPath: current.path) {
                 selection = nil
                 isEditing = false
             }
@@ -89,6 +99,25 @@ final class Workspace {
             }
             reloadToken += 1
         }
+    }
+
+    private static func directories(in nodes: [FileNode]) -> [URL] {
+        nodes.flatMap { node in node.isDirectory ? [node.url] + directories(in: node.children ?? []) : [] }
+    }
+
+    /// 볼트 파일의 상대경로 목록 (렌더러에 넘겨 없는 위키링크를 표시)
+    var pagePaths: [String] {
+        guard let rootPath = rootURL?.path else { return [] }
+        return files.map { VaultScanner.relativePath(of: $0.url, rootPath: rootPath) }
+    }
+
+    /// 홈 문서 (index.md, wiki/index.md 등)
+    var homeURL: URL? { homeDocument() }
+
+    /// 변경 기록 문서 (log.md 또는 wiki/log.md)
+    var logURL: URL? {
+        guard let rootPath = rootURL?.path else { return nil }
+        return files.first { ["log.md", "wiki/log.md"].contains(VaultScanner.relativePath(of: $0.url, rootPath: rootPath).lowercased()) }?.url
     }
 
     private func homeDocument() -> URL? {
@@ -105,7 +134,27 @@ final class Workspace {
 
     // MARK: - 탐색
 
+    /// 새로 만든 문서를 아무것도 쓰지 않고 떠났다면 지운다. 편집기가 마지막 저장을 끝낼 시간을 둔 뒤 확인한다.
+    private func scheduleUntouchedCheck() {
+        guard let pending = untouchedNewDocument else { return }
+        Task {
+            try? await Task.sleep(for: .milliseconds(400))
+            guard untouchedNewDocument?.url == pending.url else { return }
+            let stillOpenForEditing = selection == pending.url && isEditing
+            guard !stillOpenForEditing else { return }
+            untouchedNewDocument = nil
+            if let data = try? Data(contentsOf: pending.url),
+               String(decoding: data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+                == pending.content.trimmingCharacters(in: .whitespacesAndNewlines) {
+                try? FileManager.default.removeItem(at: pending.url)
+                if selection == pending.url { selection = nil }
+                rescan(selectHome: true)
+            }
+        }
+    }
+
     func navigate(to url: URL, fragment: String? = nil) {
+        defer { scheduleUntouchedCheck() }
         if url == selection {
             self.fragment = fragment
             return
@@ -116,20 +165,37 @@ final class Workspace {
         forwardStack.removeAll()
         selection = url
         self.fragment = fragment
+        rewatch()
     }
 
     func goBack() {
+        defer { scheduleUntouchedCheck() }
         guard let previous = backStack.popLast() else { return }
         if let current = selection { forwardStack.append(current) }
         selection = previous
         fragment = nil
+        rewatch()
     }
 
     func goForward() {
+        defer { scheduleUntouchedCheck() }
         guard let next = forwardStack.popLast() else { return }
         if let current = selection { backStack.append(current) }
         selection = next
         fragment = nil
+        rewatch()
+    }
+
+    /// 편집 중 삭제된 문서 배너의 [닫기]
+    func closeDeletedDocument() {
+        isEditing = false
+        selection = nil
+        rescan(selectHome: true)
+    }
+
+    private func rewatch() {
+        guard let root = rootURL else { return }
+        watcher.update(directories: [root] + Self.directories(in: tree), file: selection)
     }
 
     func reload() {
@@ -146,6 +212,7 @@ final class Workspace {
     func toggleEditing() {
         guard canEditSelection || isEditing else { return }
         isEditing.toggle()
+        if !isEditing { scheduleUntouchedCheck() }
     }
 
     func requestSave() {
@@ -179,10 +246,50 @@ final class Workspace {
             if let file = resolveWikilink(target) {
                 navigate(to: file, fragment: fragment)
             } else {
-                errorMessage = "‘\(target)’ 문서가 아직 없습니다."
+                let folder = selection?.deletingLastPathComponent() ?? rootURL
+                if let folder {
+                    newDocumentRequest = NewDocumentRequest(name: target, folder: folder)
+                }
             }
         default:
             break
+        }
+    }
+
+    /// 없는 위키링크의 새 문서를 링크한 문서와 같은 폴더에 만들고 편집기로 연다.
+    func createDocument(_ request: NewDocumentRequest) {
+        // desktop과 같은 규칙: 파일명에 쓸 수 없는 문자(\ : * ? " < > |)가 있으면 만들지 않는다.
+        // 이름의 "/"는 폴더 구분으로 취급하고, ".."나 볼트 밖 경로는 거부한다 (core Vault::abs_path와 동일).
+        var name = request.name.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let hash = name.firstIndex(of: "#") { name = String(name[..<hash]) }
+        let components = name.split(separator: "/").map(String.init).filter { $0 != "." && !$0.isEmpty }
+        guard !components.isEmpty, !components.contains(".."),
+              !name.contains(where: { "\\:*?\"<>|".contains($0) }) else {
+            errorMessage = "문서 이름에 사용할 수 없는 문자가 있습니다."
+            return
+        }
+        var url = request.folder
+        for (index, component) in components.enumerated() {
+            let isLast = index == components.count - 1
+            let part = isLast && !component.lowercased().hasSuffix(".md") ? component + ".md" : component
+            url = url.appending(path: part)
+        }
+        guard let root = rootURL, url.standardizedFileURL.path.hasPrefix(root.path + "/") else {
+            errorMessage = "문서 이름에 사용할 수 없는 문자가 있습니다."
+            return
+        }
+        do {
+            if !FileManager.default.fileExists(atPath: url.path) {
+                let content = "# \(components.last!)\n\n".replacingOccurrences(of: ".md\n", with: "\n")
+                try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+                try Data(content.utf8).write(to: url, options: .atomic)
+                untouchedNewDocument = (url, content)
+            }
+            rescan()
+            navigate(to: url)
+            isEditing = true
+        } catch {
+            errorMessage = "문서를 만들지 못했습니다: \(error.localizedDescription)"
         }
     }
 
@@ -242,6 +349,13 @@ final class Workspace {
         scopedURL?.stopAccessingSecurityScopedResource()
         scopedURL = nil
     }
+}
+
+/// 없는 위키링크를 눌렀을 때의 새 문서 요청
+struct NewDocumentRequest: Identifiable {
+    let name: String
+    let folder: URL
+    var id: String { folder.path + "/" + name }
 }
 
 /// 렌더러가 쓰는 leaf:// URL 규칙

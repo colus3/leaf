@@ -42,3 +42,25 @@ Rust 핵심 라이브러리 `leaf-core` (볼트 스캔, 위키링크, 검색, gi
 
 - 검색: core는 줄 단위 결과 + 파일명 매칭, iOS는 파일당 하나 + 매칭 횟수 + 발음 부호 무시. UI 용도가 달라 통일하지 않는다.
 - 위키링크 이름에 포함된 `#헤딩` 제거는 core의 `resolve_wikilink`가 직접 처리하고, iOS는 호출 전에 이미 분리한다.
+
+## git pull 병합 규칙 (core · iOS 공통)
+
+`pull`은 `origin`에서 현재 브랜치를 fetch(`FETCH_HEAD`)한 뒤 `merge_analysis`로 판단한다. detached HEAD면 에러.
+
+| 상황 | 동작 | 결과 |
+|---|---|---|
+| 이미 최신 | 아무것도 안 함 | `up_to_date` |
+| 원격만 앞섬 | fast-forward | `fast_forwarded` |
+| 갈라짐, 충돌 없음 | merge 커밋 생성, 부모 = (로컬 HEAD, 원격), 메시지 `Merge remote-tracking branch 'origin/<브랜치>'` | `merged` |
+| 갈라짐, 충돌 있음 | **아무것도 바꾸지 않고** 에러 | `conflict` + 충돌 파일 목록 |
+| 커밋 안 된 로컬 변경이 pull 로 바뀔 파일과 겹침 | 아무것도 바꾸지 않고 에러 | `local_changes` + 겹치는 파일 목록 |
+
+구현 요령 (libgit2 로 같은 동작을 낼 것):
+1. 병합은 **메모리에서 먼저** 한다: `git_merge_commits(ours, theirs)` → 인덱스. `git_index_has_conflicts` 면 충돌 파일(our/their/ancestor 의 path 합집합, 정렬·중복 제거)을 에러에 담고 끝낸다. 작업 트리·인덱스·HEAD 는 건드리지 않으므로 별도의 abort 가 필요 없다. (`git_merge` 로 작업 트리에서 병합하지 않는다.)
+2. 충돌이 없으면 인덱스를 트리로 쓴다(`git_index_write_tree_to`).
+3. 로컬 변경 검사: (HEAD 트리 → 목표 트리) diff 의 변경 경로 집합과 `status`(untracked 포함) 경로 집합의 교집합이 비어 있지 않으면 `local_changes`. fast-forward 때도 같은 검사를 한다.
+4. 작업 트리 반영은 SAFE checkout (`git_checkout_tree` + `GIT_CHECKOUT_SAFE`). 겹치지 않는 로컬 변경은 그대로 남는다. 그다음 fast-forward 면 브랜치 ref 이동, 병합이면 두 부모로 커밋 (`update_ref = HEAD`).
+5. 서명은 git config(user.name/email), 없으면 `Leaf <leaf@localhost>`.
+
+에러(`LeafError`)에는 `kind` + `message` + `files`(충돌/겹침 파일 상대경로, 없으면 빈 배열)가 있다.
+`push` 가 원격이 앞서 있어 거부되면 `conflict`(files 없음): 앱은 pull 을 먼저 하게 안내한다.

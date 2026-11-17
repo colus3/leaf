@@ -4,12 +4,13 @@ struct ContentView: View {
     @Environment(Workspace.self) private var workspace
     @Environment(\.scenePhase) private var scenePhase
     @State private var isCloneShown = false
-    @State private var isBacklinksShown = false
+    @Environment(\.horizontalSizeClass) private var sizeClass
+    @State private var compactColumn: NavigationSplitViewColumn = .sidebar
 
     var body: some View {
         @Bindable var workspace = workspace
 
-        NavigationSplitView {
+        NavigationSplitView(preferredCompactColumn: $compactColumn) {
             Group {
                 if workspace.rootURL == nil {
                     ContentUnavailableView {
@@ -57,16 +58,38 @@ struct ContentView: View {
                         ) { workspace.toggleEditing() }
                         .help(workspace.isEditing ? "읽기 모드로 전환 (⌘E)" : "편집 모드로 전환 (⌘E)")
                     }
-                    if workspace.selection != nil {
-                        Button("백링크", systemImage: "link") { isBacklinksShown = true }
-                    }
-                    if workspace.sync.isRepository {
-                        Button(action: { workspace.isSyncPresented = true }) {
-                            Label("동기화", systemImage: syncIcon)
+                    if sizeClass != .compact {
+                        if workspace.selection != nil {
+                            Button("백링크", systemImage: "link") { workspace.isBacklinksPresented.toggle() }
+                        }
+                        if workspace.sync.isRepository {
+                            Button(action: { workspace.isSyncPresented = true }) {
+                                Label("동기화", systemImage: syncIcon)
+                            }
                         }
                     }
                     Button("새로고침", systemImage: "arrow.clockwise") { workspace.reload() }
                         .disabled(workspace.rootURL == nil)
+                }
+                // iPhone 하단 탭: 홈 · 검색 · 백링크 · 동기화
+                if sizeClass == .compact, workspace.rootURL != nil {
+                    ToolbarItemGroup(placement: .bottomBar) {
+                        tabButton("홈", systemImage: "house") {
+                            if let home = workspace.homeURL { workspace.navigate(to: home) }
+                            compactColumn = .detail
+                        }
+                        Spacer()
+                        tabButton("검색", systemImage: "magnifyingglass") {
+                            compactColumn = .sidebar
+                            workspace.isSearchPresented = true
+                        }
+                        Spacer()
+                        tabButton("백링크", systemImage: "link") { workspace.isBacklinksPresented.toggle() }
+                        if workspace.sync.isRepository {
+                            Spacer()
+                            tabButton("동기화", systemImage: syncIcon, badge: workspace.sync.status?.changes.count ?? 0) { workspace.isSyncPresented = true }
+                        }
+                    }
                 }
             }
         }
@@ -74,9 +97,23 @@ struct ContentView: View {
         .sheet(isPresented: $isCloneShown) { CloneView() }
         .sheet(isPresented: $workspace.isSyncPresented) { SyncView() }
         // 넓은 화면(iPad, Mac)에서는 오른쪽 패널, 좁은 화면(iPhone)에서는 시트로 보인다.
-        .inspector(isPresented: $isBacklinksShown) {
+        .inspector(isPresented: $workspace.isBacklinksPresented) {
             BacklinksView()
                 .inspectorColumnWidth(min: 260, ideal: 320, max: 440)
+        }
+        .onAppear { if workspace.selection != nil { compactColumn = .detail } }
+        .onChange(of: workspace.selection) { _, new in
+            if new != nil { compactColumn = .detail }
+        }
+        .alert(
+            "새 문서를 만들까요?",
+            isPresented: Binding(get: { workspace.newDocumentRequest != nil }, set: { if !$0 { workspace.newDocumentRequest = nil } }),
+            presenting: workspace.newDocumentRequest
+        ) { request in
+            Button("만들기") { workspace.createDocument(request) }
+            Button("취소", role: .cancel) {}
+        } message: { request in
+            Text("‘\(request.name)’ 문서가 아직 없습니다. 현재 문서와 같은 폴더에 만들고 편집기로 엽니다.")
         }
         // 앱으로 돌아올 때 외부에서 바뀐 파일(다른 앱, Files 등)을 다시 읽는다.
         .onChange(of: scenePhase) { _, phase in
@@ -97,6 +134,26 @@ struct ContentView: View {
 }
 
 extension ContentView {
+    fileprivate func tabButton(_ title: String, systemImage: String, badge: Int = 0, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            VStack(spacing: 2) {
+                Image(systemName: systemImage)
+                    .overlay(alignment: .topTrailing) {
+                        if badge > 0 {
+                            Text(badge > 99 ? "99+" : "\(badge)")
+                                .font(.system(size: 9, weight: .bold))
+                                .foregroundStyle(LeafColor.onAccent)
+                                .padding(.horizontal, 4)
+                                .background(LeafColor.accent, in: Capsule())
+                                .offset(x: 10, y: -6)
+                        }
+                    }
+                Text(title).font(.system(size: 10))
+            }
+            .frame(minWidth: LeafSize.tapTarget, minHeight: LeafSize.tapTarget - 8)
+        }
+    }
+
     /// 변경사항이 있으면 채워진 아이콘으로 표시한다.
     fileprivate var syncIcon: String {
         let status = workspace.sync.status

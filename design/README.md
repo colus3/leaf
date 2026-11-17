@@ -28,6 +28,8 @@
 |---|---|---|
 | `mode`, `source`, `language` | (기존 계약) | 렌더링 대상 |
 | `wikilinkBase` | `leaf://wikilink/` | `[[링크]]`, `![[임베드]]`가 만드는 URL 접두어. 예: `http://leaf.localhost/wikilink/`, `/wikilink/` |
+| `pages` | (없음) | 볼트 파일 상대경로 배열. 주면 없는 위키링크에 `a.wikilink.missing`을 붙인다 |
+| `exists` | (없음) | `exists(name)` -> boolean 함수. `pages` 대신 사용 가능 |
 | `appBase` | leaf.js가 로드된 디렉토리 | mermaid 같은 지연 로드 번들의 접두어 |
 
 `<html data-theme="light|dark">`를 주면 시스템 설정 대신 그 테마로 고정된다. 안 주면 `prefers-color-scheme`을 따른다.

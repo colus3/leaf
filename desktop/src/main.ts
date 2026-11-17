@@ -1,7 +1,8 @@
 // Leaf 데스크톱 UI. 문서는 격리된 iframe(leaf:// 스킴)에서 렌더링하고,
 // 스캔·검색·git은 Tauri command(core)를 호출한다.
 import { invoke } from "@tauri-apps/api/core";
-import { open as pickFolder } from "@tauri-apps/plugin-dialog";
+import { listen } from "@tauri-apps/api/event";
+import { ask, open as pickFolder } from "@tauri-apps/plugin-dialog";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import "../../design/tokens/tokens.css";
 import "./style.css";
@@ -24,6 +25,7 @@ const $ = <T extends HTMLElement>(id: string) => document.getElementById(id) as 
 const ORIGIN = navigator.userAgent.includes("Windows") ? "http://leaf.localhost" : "leaf://localhost";
 const LAST_VAULT_KEY = "leaf.lastVault";
 const USERNAME_KEY = "leaf.gitUser";
+const TREE_TITLES_KEY = "leaf.treeTitles";
 
 function docURL(path: string, hash = "", bust = false): string {
   const enc = path.split("/").map(encodeURIComponent).join("/");
@@ -43,6 +45,11 @@ const state = {
   expanded: new Set<string>(),
   git: null as GitStatus | null,
   gitBusy: "",
+  titles: new Map<string, string>(),
+  treeTitles: localStorage.getItem(TREE_TITLES_KEY) !== "0", // 트리에 파일명 대신 문서 제목을 표시
+  externalChange: false, // 편집 중인 파일이 바깥에서 바뀜
+  selfWriteAt: 0,
+  newDoc: null as { path: string; content: string } | null, // 방금 만든 문서 (아무것도 안 쓰고 취소하면 지운다)
 };
 
 const el = {
@@ -53,6 +60,7 @@ const el = {
   btnEdit: $<HTMLButtonElement>("btn-edit"), btnSave: $<HTMLButtonElement>("btn-save"), btnCancel: $<HTMLButtonElement>("btn-cancel"),
   btnHome: $<HTMLButtonElement>("btn-home"), vaultName: $("vault-name"),
   gitLine: $("git-line"), gitText: $("git-text"),
+  btnTitles: $<HTMLButtonElement>("btn-titles"), banner: $("banner"),
   blHead: $("backlinks-head"), blList: $("backlinks-list"), bl: $("backlinks"),
 };
 
@@ -74,6 +82,14 @@ function toast(text: string, error = false) {
 
 const baseName = (p: string) => p.split("/").pop() ?? p;
 const displayName = (n: FileNode) => (n.kind === "markdown" ? n.name.replace(/\.(md|markdown)$/i, "") : n.name);
+/** 트리용 표시 이름: md는 문서 제목(설정으로 파일명 전환), log.md는 "변경 기록". */
+function treeLabel(n: FileNode): string {
+  if (isLogPath(n.path)) return "변경 기록";
+  if (n.kind === "markdown" && state.treeTitles) return state.titles.get(n.path) ?? displayName(n);
+  return displayName(n);
+}
+const isLogPath = (p: string) => p === "log.md" || p === "wiki/log.md";
+const logPath = () => ["log.md", "wiki/log.md"].find((p) => findNode(state.tree, p));
 const isMarkdown = (p: string) => /\.(md|markdown)$/i.test(p);
 
 // ---------------------------------------------------------------- 볼트 열기
@@ -83,6 +99,7 @@ async function openVault(path: string) {
     const info = await invoke<VaultInfo>("open_vault", { path });
     state.vault = info;
     state.tree = await invoke<FileNode[]>("vault_tree");
+    await loadTitles();
     state.back = []; state.forward = []; state.current = null; state.editing = false;
     state.expanded.clear();
     localStorage.setItem(LAST_VAULT_KEY, path);
@@ -98,6 +115,12 @@ async function openVault(path: string) {
     localStorage.removeItem(LAST_VAULT_KEY);
     showEmpty("폴더를 열어 문서를 읽으세요.");
   }
+}
+
+async function loadTitles() {
+  try {
+    state.titles = new Map(Object.entries(await invoke<Record<string, string>>("vault_titles")));
+  } catch { state.titles = new Map(); }
 }
 
 function showEmpty(message: string) {
@@ -118,12 +141,16 @@ async function chooseFolder() {
 function renderTree() {
   el.tree.textContent = "";
   const entries = new Map<string, string>(state.git?.entries.map((e) => [e.path, e.status]) ?? []);
+  // 홈과 변경 기록은 트리 맨 위에 고정한다.
   if (state.vault?.home) el.tree.append(row(0, "홈", state.vault.home, false, undefined, entries.get(state.vault.home)));
+  const log = logPath();
+  if (log) el.tree.append(row(0, "변경 기록", log, false, undefined, entries.get(log)));
+  el.tree.lastElementChild?.classList.add("pin-end");
   const walk = (nodes: FileNode[], depth: number) => {
     for (const n of nodes) {
       const isDir = n.kind === "directory";
       const open = state.expanded.has(n.path);
-      const node = row(depth, displayName(n), n.path, isDir, isDir ? open : undefined, entries.get(n.path), n.kind);
+      const node = row(depth, treeLabel(n), n.path, isDir, isDir ? open : undefined, entries.get(n.path), n.kind);
       el.tree.append(node);
       if (isDir && open && n.children) walk(n.children, depth + 1);
     }
@@ -166,13 +193,13 @@ function expandTo(path: string) {
 
 async function navigate(path: string, hash = "", opts: { push?: boolean } = {}) {
   if (!(await confirmDiscard())) return;
-  if (opts.push !== false && state.current) { state.back.push(state.current); state.forward = []; }
+  if (opts.push !== false && state.current && findNode(state.tree, state.current.path)) { state.back.push(state.current); state.forward = []; }
   await show(path, hash);
 }
 
 async function show(path: string, hash: string, bust = false) {
   state.current = { path, hash };
-  state.editing = false; state.dirty = false;
+  state.editing = false; state.dirty = false; setExternalChange(false);
   el.empty.hidden = true; el.editor.hidden = true; el.viewer.hidden = false;
   el.viewer.src = docURL(path, hash, bust);
   const node = findNode(state.tree, path);
@@ -243,7 +270,7 @@ async function handleLink(href: string, raw: string) {
     const name = path.slice("/wikilink/".length);
     const target = await invoke<string | null>("resolve_wikilink", { name });
     if (target) await navigate(target, hash);
-    else toast(`문서를 찾을 수 없습니다: ${name}`, true);
+    else await offerCreate(name);
   } else {
     // 상대 markdown 링크: core가 해석한다 (확장자 생략, 볼트 루트 기준 /x.md 등 포함).
     const from = state.current?.path ?? "";
@@ -252,6 +279,29 @@ async function handleLink(href: string, raw: string) {
     else if (path.startsWith("/vault/")) await navigate(path.slice("/vault/".length), hash);
     else toast(`문서를 찾을 수 없습니다: ${raw || path}`, true);
   }
+}
+
+/** 없는 위키링크: 링크한 문서와 같은 폴더에 새 md를 만들고 편집 모드로 연다. */
+async function offerCreate(name: string) {
+  const clean = name.replace(/\.md$/i, "").replace(/[\\:*?"<>|]/g, "").trim();
+  if (/[\\:*?"<>|]/.test(name)) { toast("문서 이름에 사용할 수 없는 문자가 있습니다.", true); return; }
+  if (!clean || clean.split("/").some((seg) => seg === ".." || seg === ".")) {
+    toast(`문서를 찾을 수 없습니다: ${name}`, true);
+    return;
+  }
+  if (!(await ask(`${clean}.md 문서가 아직 없습니다. 현재 문서와 같은 폴더에 만듭니다.`, { title: "새 문서를 만들까요?", okLabel: "만들기", cancelLabel: "취소" }))) return;
+  const dir = state.current?.path.includes("/") ? state.current.path.replace(/\/[^/]*$/, "/") : "";
+  const path = `${dir}${clean}.md`;
+  try {
+    if (!(await confirmDiscard())) return;
+    const content = `# ${baseName(clean)}\n\n`;
+    state.tree = await invoke<FileNode[]>("create_text", { path, content });
+    await loadTitles();
+    await navigate(path);
+    await startEdit();
+    state.newDoc = { path, content };
+    refreshGit();
+  } catch (e) { toast(errMsg(e), true); }
 }
 
 // ---------------------------------------------------------------- 편집
@@ -269,25 +319,53 @@ async function startEdit() {
 
 async function saveEdit() {
   if (!state.current) return;
+  if (state.externalChange && !(await ask("다른 곳의 변경을 덮어씁니다. 저장할까요?", { title: "저장", okLabel: "덮어쓰기", cancelLabel: "취소", kind: "warning" }))) return;
   try {
+    state.selfWriteAt = Date.now();
     await invoke("write_text", { path: state.current.path, content: el.editor.value });
-    state.dirty = false;
+    state.dirty = false; state.newDoc = null;
+    await loadTitles();
     await show(state.current.path, state.current.hash, true);
     refreshGit();
     toast("저장했습니다");
   } catch (e) { toast(errMsg(e), true); }
 }
 
+/** 방금 만든 문서를 내용 변경 없이 떠나면 파일을 지운다. 지웠으면 true. */
+async function cleanupNewDoc(): Promise<boolean> {
+  const nd = state.newDoc;
+  if (!nd) return false;
+  state.newDoc = null;
+  if (el.editor.value.trim() !== nd.content.trim()) return false;
+  try {
+    state.tree = await invoke<FileNode[]>("delete_file", { path: nd.path });
+    await loadTitles();
+    renderTree();
+    refreshGit();
+    return true;
+  } catch { return false; }
+}
+
 async function cancelEdit() {
+  const path = state.current?.path;
   if (!(await confirmDiscard())) return;
-  state.editing = false; state.dirty = false;
-  el.editor.hidden = true; el.viewer.hidden = false;
+  if (state.current?.path === path && !findNode(state.tree, path ?? "")) {
+    // 새 문서가 지워졌으면 이전 문서로 돌아간다.
+    const prev = state.back.pop();
+    if (prev) await show(prev.path, prev.hash);
+    else if (state.vault?.home) await show(state.vault.home, "");
+    else showEmpty("문서를 선택하세요");
+    return;
+  }
   updateToolbar();
 }
 
 async function confirmDiscard(): Promise<boolean> {
-  if (!state.editing || !state.dirty) { if (state.editing) cancelEditSilently(); return true; }
-  const ok = window.confirm("저장하지 않은 변경이 있습니다. 버릴까요?");
+  if (!state.editing || !state.dirty) {
+    if (state.editing) { await cleanupNewDoc(); cancelEditSilently(); }
+    return true;
+  }
+  const ok = await ask("저장하지 않은 변경이 있습니다. 버릴까요?", { title: "Leaf", kind: "warning" });
   if (ok) cancelEditSilently();
   return ok;
 }
@@ -305,6 +383,64 @@ el.editor.addEventListener("keydown", (e) => {
     document.execCommand("insertText", false, "  ");
   }
 });
+
+// ---------------------------------------------------------------- 외부 변경 감지
+
+function setExternalChange(on: boolean, deleted = false) {
+  state.externalChange = on;
+  el.banner.hidden = !on;
+  if (!on) return;
+  $("banner-text").textContent = deleted
+    ? "이 문서가 삭제되었습니다."
+    : "다른 곳에서 이 문서가 변경되었습니다." + (state.dirty ? " 저장하지 않은 내용이 있습니다." : "");
+  $("banner-keep").hidden = !state.dirty || deleted;
+  $("banner-reload").hidden = deleted;
+  $("banner-close").hidden = !deleted;
+}
+$("banner-close").addEventListener("click", () => { setExternalChange(false); cancelEditSilently(); });
+
+$("banner-reload").addEventListener("click", async () => {
+  if (!state.current) return;
+  if (state.dirty && !(await ask("저장하지 않은 수정 내용이 사라집니다.", { title: "다시 불러오기", okLabel: "다시 불러오기", cancelLabel: "취소", kind: "warning" }))) return;
+  try {
+    el.editor.value = await invoke<string>("read_text", { path: state.current.path });
+    state.dirty = false;
+    setExternalChange(false);
+    updateToolbar();
+  } catch (e) { toast(errMsg(e), true); }
+});
+$("banner-keep").addEventListener("click", () => setExternalChange(false));
+
+let changeTimer = 0;
+const pending = { paths: new Set<string>(), git: false };
+
+void listen<{ paths: string[]; git: boolean }>("vault-changed", (ev) => {
+  ev.payload.paths.forEach((p) => pending.paths.add(p));
+  pending.git ||= ev.payload.git;
+  clearTimeout(changeTimer);
+  changeTimer = window.setTimeout(applyExternalChanges, 200);
+});
+
+async function applyExternalChanges() {
+  const paths = new Set(pending.paths);
+  pending.paths.clear(); pending.git = false;
+  if (!state.vault) return;
+  if (paths.size) {
+    try { state.tree = await invoke<FileNode[]>("refresh_vault"); } catch { return; }
+    await loadTitles();
+    const homeNow = await invoke<string | null>("home_path").catch(() => null);
+    state.vault.home = homeNow; el.btnHome.disabled = !homeNow;
+  }
+  await refreshGit(); // 트리 다시 그리기 포함
+  const cur = state.current;
+  if (!cur || !paths.has(cur.path)) return;
+  // 내가 방금 저장한 것에 대한 알림은 무시한다.
+  if (Date.now() - state.selfWriteAt < 1500) return;
+  const gone = !findNode(state.tree, cur.path);
+  if (state.editing) setExternalChange(true, gone);
+  else if (gone) { toast("이 문서가 삭제되었습니다.", true); if (state.vault?.home && state.vault.home !== cur.path) await show(state.vault.home, "", true); else showEmpty("문서를 선택하세요"); }
+  else { await show(cur.path, cur.hash, true); toast("문서를 새로 불러왔습니다."); }
+}
 
 // ---------------------------------------------------------------- 백링크
 
@@ -421,6 +557,15 @@ function renderGitLine() {
   el.gitText.textContent = text + (g.entries.length && (g.ahead || g.behind) ? ` · ↑${g.ahead} ↓${g.behind}` : "");
 }
 
+/** 변경 종류에 따른 커밋 메시지 기본값 (영문 고정, ui-guide). */
+function defaultCommitMessage(entries: StatusEntry[]): string {
+  if (!entries.length) return "";
+  const verb = (st: string) => (st === "added" || st === "untracked" ? "Add" : st === "deleted" ? "Remove" : "Update");
+  const verbs = new Set(entries.map((e) => verb(e.status)));
+  const v = verbs.size === 1 ? [...verbs][0] : "Update";
+  return entries.length === 1 ? `${v} ${baseName(entries[0].path)}` : `${v} ${entries.length} files`;
+}
+
 function gitUser(): string { return localStorage.getItem(USERNAME_KEY) ?? "git"; }
 
 function dialog(build: (box: HTMLElement, close: () => void) => void) {
@@ -445,6 +590,7 @@ function openGitDialog() {
       <label>사용자명 (HTTPS)<input id="g-user"></label>
       <label>개인 액세스 토큰 (PAT, OS 키체인에 저장)<input id="g-token" type="password" placeholder="비워 두면 저장된 토큰 사용"></label>
       <div class="err" id="g-err"></div>
+      <div class="buttons" id="g-extra" hidden></div>
       <div class="buttons">
         <button id="g-pull">가져오기(pull)</button>
         <button id="g-commit">커밋</button>
@@ -461,15 +607,21 @@ function openGitDialog() {
     }
     if (!g.entries.length) ul.innerHTML = '<li class="muted" style="padding:0">변경된 파일이 없습니다</li>';
     const msg = box.querySelector<HTMLInputElement>("#g-msg")!;
-    msg.value = `Update ${g.entries.length} files`;
+    msg.value = defaultCommitMessage(g.entries);
+    msg.placeholder = "커밋 메시지";
+    msg.select();
+    const commitBtn = box.querySelector<HTMLButtonElement>("#g-commit")!;
+    commitBtn.disabled = !g.entries.length;
+    msg.addEventListener("input", () => (commitBtn.disabled = !msg.value.trim() || !g.entries.length));
     const user = box.querySelector<HTMLInputElement>("#g-user")!;
     user.value = gitUser();
     const token = box.querySelector<HTMLInputElement>("#g-token")!;
     const err = box.querySelector<HTMLElement>("#g-err")!;
-    const buttons = box.querySelectorAll<HTMLButtonElement>(".buttons button");
+    const buttons = box.querySelectorAll<HTMLButtonElement>(".buttons:not(#g-extra) button");
+    const extra = box.querySelector<HTMLElement>("#g-extra")!;
 
     const run = async (busy: string, fn: () => Promise<string | void>) => {
-      err.textContent = "";
+      err.textContent = ""; extra.hidden = true; extra.textContent = "";
       buttons.forEach((b) => (b.disabled = true));
       state.gitBusy = busy; renderGitLine();
       try {
@@ -487,15 +639,25 @@ function openGitDialog() {
         state.gitBusy = ""; renderGitLine();
         err.textContent = describeGitError(e);
         buttons.forEach((b) => (b.disabled = false));
+        const kind = e && typeof e === "object" ? (e as { kind?: string }).kind : "";
+        // 인증 오류는 토큰 다시 입력, 네트워크 오류는 다시 시도 (ui-guide)
+        const action = kind === "auth" ? ["토큰 다시 입력", () => { token.focus(); }] : kind === "network" ? ["다시 시도", () => void run(busy, fn)] : null;
+        if (action) {
+          const b = document.createElement("button");
+          b.textContent = action[0] as string;
+          b.addEventListener("click", action[1] as () => void);
+          extra.append(b); extra.hidden = false;
+        }
       }
     };
     box.querySelector("#g-pull")!.addEventListener("click", () => run("가져오는 중…", async () => {
       const r = await invoke<string>("git_pull", { username: user.value || "git" });
-      return r === "up_to_date" ? "이미 최신입니다" : "가져왔습니다";
+      if (r === "up_to_date") return "이미 최신입니다.";
+      return r === "merged" ? "원격 변경을 병합했습니다." : "원격 변경을 가져왔습니다.";
     }));
     box.querySelector("#g-commit")!.addEventListener("click", () => run("커밋 중…", async () => {
-      await invoke("git_commit", { message: msg.value || "Update" });
-      return "커밋했습니다";
+      await invoke("git_commit", { message: msg.value.trim() });
+      return "커밋했습니다. 보내기(push)를 누르면 원격에 반영됩니다.";
     }));
     box.querySelector("#g-push")!.addEventListener("click", () => run("보내는 중…", async () => {
       await invoke("git_push", { username: user.value || "git" });
@@ -506,11 +668,18 @@ function openGitDialog() {
 }
 
 function describeGitError(e: unknown): string {
-  const kind = e && typeof e === "object" && "kind" in e ? String((e as { kind: unknown }).kind) : "";
+  const obj = (e && typeof e === "object" ? e : {}) as { kind?: string; files?: string[] };
+  const files = obj.files ?? [];
+  const list = files.length ? `\n${files.join("\n")}` : "";
   const m = errMsg(e);
-  switch (kind) {
-    case "auth": return `인증에 실패했습니다. 사용자명과 토큰을 확인하세요. (${m})`;
-    case "conflict": return "원격에 먼저 올라온 변경이 있어 합칠 수 없습니다. 터미널에서 해결한 뒤 다시 시도하세요.";
+  switch (obj.kind) {
+    case "auth": return "인증에 실패했습니다. 토큰을 확인하세요.";
+    case "network": return "원격에 연결하지 못했습니다.";
+    case "conflict":
+      return files.length
+        ? `충돌 ${files.length}개: 직접 해결해야 합니다.${list}`
+        : "원격에 먼저 올라온 변경이 있습니다. 가져오기(pull)를 먼저 하세요.";
+    case "local_changes": return `저장하지 않은 변경과 겹칩니다. 먼저 커밋하세요.${list}`;
     case "nothing_to_commit": return "커밋할 변경이 없습니다.";
     default: return m;
   }
@@ -565,6 +734,13 @@ el.btnEdit.addEventListener("click", () => void startEdit());
 el.btnSave.addEventListener("click", () => void saveEdit());
 el.btnCancel.addEventListener("click", () => void cancelEdit());
 el.gitLine.addEventListener("click", openGitDialog);
+el.btnTitles.addEventListener("click", () => {
+  state.treeTitles = !state.treeTitles;
+  localStorage.setItem(TREE_TITLES_KEY, state.treeTitles ? "1" : "0");
+  el.btnTitles.textContent = state.treeTitles ? "제목" : "파일명";
+  renderTree();
+});
+el.btnTitles.textContent = state.treeTitles ? "제목" : "파일명";
 
 window.addEventListener("keydown", (e) => {
   const mod = e.metaKey || e.ctrlKey;

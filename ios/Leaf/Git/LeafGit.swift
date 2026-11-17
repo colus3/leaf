@@ -109,7 +109,7 @@ enum LeafGit {
 
     // MARK: - pull (fetch + fast-forward)
 
-    static func pull(at directory: URL, credentials: GitCredentials?) throws -> GitPullResult {
+    static func pull(at directory: URL, credentials: GitCredentials?, identity: GitIdentity) throws -> GitPullResult {
         let repo = try open(directory)
         defer { git_repository_free(repo) }
         let auth = AuthContext(credentials)
@@ -132,16 +132,17 @@ enum LeafGit {
         var head: OpaquePointer?
         try check(git_repository_head(&head, repo), message: "현재 브랜치에 커밋이 없습니다.")
         defer { git_reference_free(head) }
-        guard git_reference_is_branch(head) != 0, let name = git_reference_shorthand(head) else {
+        guard git_reference_is_branch(head) != 0, let name = git_reference_shorthand(head),
+              var ours = git_reference_target(head)?.pointee else {
             throw GitError("브랜치가 아닌 상태(detached HEAD)에서는 pull할 수 없습니다.")
         }
         let branch = String(cString: name)
-        guard var upstream = upstreamOID(repo, branch: branch) else {
+        guard var theirs = upstreamOID(repo, branch: branch) else {
             throw GitError("원격에 ‘\(branch)’ 브랜치가 없습니다.")
         }
 
         var annotated: OpaquePointer?
-        try check(git_annotated_commit_lookup(&annotated, repo, &upstream))
+        try check(git_annotated_commit_lookup(&annotated, repo, &theirs))
         defer { git_annotated_commit_free(annotated) }
 
         var analysis = GIT_MERGE_ANALYSIS_NONE
@@ -152,35 +153,108 @@ enum LeafGit {
         })
 
         let flags = analysis.rawValue
-        if flags & GIT_MERGE_ANALYSIS_UP_TO_DATE.rawValue != 0 {
-            return .upToDate
+        if flags & GIT_MERGE_ANALYSIS_UP_TO_DATE.rawValue != 0 { return .upToDate }
+        let isFastForward = flags & GIT_MERGE_ANALYSIS_FASTFORWARD.rawValue != 0
+
+        var oursCommit: OpaquePointer?
+        var theirsCommit: OpaquePointer?
+        try check(git_commit_lookup(&oursCommit, repo, &ours))
+        defer { git_commit_free(oursCommit) }
+        try check(git_commit_lookup(&theirsCommit, repo, &theirs))
+        defer { git_commit_free(theirsCommit) }
+
+        // 3) 목표 트리 결정. 갈라졌으면 메모리에서 먼저 병합하고, 충돌이면 아무것도 바꾸지 않고 끝낸다.
+        var targetTree: OpaquePointer?
+        if isFastForward {
+            try check(git_commit_tree(&targetTree, theirsCommit))
+        } else {
+            var mergeOptions = git_merge_options()
+            try check(git_merge_options_init(&mergeOptions, UInt32(GIT_MERGE_OPTIONS_VERSION)))
+            var merged: OpaquePointer?
+            try check(git_merge_commits(&merged, repo, oursCommit, theirsCommit, &mergeOptions))
+            defer { git_index_free(merged) }
+            if git_index_has_conflicts(merged) != 0 {
+                throw GitError(
+                    "원격과 갈라져 병합했지만 충돌이 있습니다. 직접 해결해야 합니다.",
+                    kind: .conflict,
+                    files: conflictPaths(merged)
+                )
+            }
+            var treeOID = git_oid()
+            try check(git_index_write_tree_to(&treeOID, merged, repo))
+            try check(git_tree_lookup(&targetTree, repo, &treeOID))
         }
-        guard flags & GIT_MERGE_ANALYSIS_FASTFORWARD.rawValue != 0 else {
+        defer { git_tree_free(targetTree) }
+
+        // 4) 커밋 안 된 로컬 변경이 (HEAD 트리 → 목표 트리) 변경 경로와 겹치면 아무것도 바꾸지 않는다.
+        var headTree: OpaquePointer?
+        try check(git_commit_tree(&headTree, oursCommit))
+        defer { git_tree_free(headTree) }
+        let changedPaths = try diffPaths(repo, from: headTree, to: targetTree)
+        let dirty = Set(try status(at: directory).changes.map(\.path))
+        let overlap = changedPaths.intersection(dirty).sorted()
+        if !overlap.isEmpty {
             throw GitError(
-                "로컬과 원격이 갈라져 자동으로 합칠 수 없습니다. 다른 기기에서 먼저 정리한 뒤 다시 pull하세요.",
-                kind: .conflict
+                "저장하지 않은 변경과 겹칩니다. 먼저 커밋하세요.",
+                kind: .localChanges,
+                files: overlap
             )
         }
 
-        // 3) fast-forward: 작업 트리를 체크아웃(SAFE)한 뒤 브랜치 ref를 옮긴다.
-        var object: OpaquePointer?
-        try check(git_object_lookup(&object, repo, &upstream, GIT_OBJECT_COMMIT))
-        defer { git_object_free(object) }
-
+        // 5) 작업 트리 반영(SAFE checkout) 후 ref 이동 또는 병합 커밋 생성
         var checkout = git_checkout_options()
         try check(git_checkout_options_init(&checkout, UInt32(GIT_CHECKOUT_OPTIONS_VERSION)))
         checkout.checkout_strategy = GIT_CHECKOUT_SAFE.rawValue
-        let checkoutCode = git_checkout_tree(repo, object, &checkout)
-        if checkoutCode != 0 {
-            throw GitError(
-                "커밋하지 않은 로컬 변경이 원격 변경과 겹칩니다. 먼저 commit하거나 변경을 되돌리세요.",
-                kind: .conflict
-            )
+        try check(git_checkout_tree(repo, targetTree, &checkout), message: "작업 트리를 갱신하지 못했습니다.")
+
+        if isFastForward {
+            var newRef: OpaquePointer?
+            try check(git_reference_set_target(&newRef, head, &theirs, "pull: fast-forward"))
+            git_reference_free(newRef)
+            return .fastForwarded(files: changedPaths.count)
         }
-        var newRef: OpaquePointer?
-        try check(git_reference_set_target(&newRef, head, &upstream, "pull: fast-forward"))
-        git_reference_free(newRef)
-        return .fastForwarded
+
+        var signature: UnsafeMutablePointer<git_signature>?
+        try check(git_signature_now(&signature, identity.name, identity.email))
+        defer { git_signature_free(signature) }
+        var commitOID = git_oid()
+        var parents: [OpaquePointer?] = [oursCommit, theirsCommit]
+        let message = "Merge remote-tracking branch 'origin/\(branch)'"
+        let code = parents.withUnsafeMutableBufferPointer { buffer in
+            git_commit_create(&commitOID, repo, "HEAD", signature, signature, nil, message, targetTree,
+                              buffer.count, buffer.baseAddress)
+        }
+        try check(code)
+        return .merged(files: changedPaths.count)
+    }
+
+    private static func conflictPaths(_ index: OpaquePointer?) -> [String] {
+        var iterator: OpaquePointer?
+        guard git_index_conflict_iterator_new(&iterator, index) == 0 else { return [] }
+        defer { git_index_conflict_iterator_free(iterator) }
+        var paths = Set<String>()
+        var ancestor: UnsafePointer<git_index_entry>?
+        var our: UnsafePointer<git_index_entry>?
+        var their: UnsafePointer<git_index_entry>?
+        while git_index_conflict_next(&ancestor, &our, &their, iterator) == 0 {
+            for entry in [ancestor, our, their] {
+                if let path = entry?.pointee.path { paths.insert(String(cString: path)) }
+            }
+        }
+        return paths.sorted()
+    }
+
+    private static func diffPaths(_ repo: OpaquePointer, from: OpaquePointer?, to: OpaquePointer?) throws -> Set<String> {
+        var diff: OpaquePointer?
+        try check(git_diff_tree_to_tree(&diff, repo, from, to, nil))
+        defer { git_diff_free(diff) }
+        var paths = Set<String>()
+        for index in 0..<git_diff_num_deltas(diff) {
+            guard let delta = git_diff_get_delta(diff, index)?.pointee else { continue }
+            if let path = delta.new_file.path { paths.insert(String(cString: path)) }
+            if let path = delta.old_file.path { paths.insert(String(cString: path)) }
+        }
+        return paths
     }
 
     // MARK: - commit (전체 add)
@@ -316,11 +390,24 @@ enum LeafGit {
     private static func check(_ code: Int32, message: String? = nil, auth: AuthContext? = nil) throws {
         guard code < 0 else { return }
         let detail = lastErrorMessage()
-        if let auth, auth.attempts > 0 || code == GIT_EAUTH.rawValue {
-            if auth.hasCredentials {
-                throw GitError("인증에 실패했습니다. 사용자 이름과 토큰(PAT) 권한을 확인하세요. (\(detail))", kind: .authentication)
+        let lower = detail.lowercased()
+        let klass = git_error_last().map { Int32($0.pointee.klass) } ?? 0
+
+        // core와 같은 분류: auth(401/403, 인증 실패, 토큰 만료) / network(DNS, 연결 거부, 타임아웃, TLS, 오프라인) / 그 외
+        let isAuth = code == GIT_EAUTH.rawValue
+            || (auth?.attempts ?? 0) > 1
+            || ["401", "403", "authentication", "unauthorized", "forbidden", "credentials"].contains { lower.contains($0) }
+        if isAuth {
+            if auth?.hasCredentials == true {
+                throw GitError("인증에 실패했습니다. 사용자 이름과 토큰(PAT) 권한·만료를 확인하세요. (\(detail))", kind: .authentication)
             }
             throw GitError("인증이 필요합니다. 토큰(PAT)을 입력하세요. (\(detail))", kind: .authentication)
+        }
+        let networkWords = ["resolve", "timed out", "timeout", "connection refused", "could not connect", "failed to connect",
+                            "offline", "network", "ssl", "tls", "certificate", "hostname", "unreachable"]
+        if klass == GIT_ERROR_NET.rawValue || klass == GIT_ERROR_SSL.rawValue
+            || networkWords.contains(where: { lower.contains($0) }) {
+            throw GitError("원격에 연결하지 못했습니다. 네트워크를 확인하세요. (\(detail))", kind: .network)
         }
         throw GitError(message.map { "\($0) (\(detail))" } ?? detail)
     }

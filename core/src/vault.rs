@@ -177,6 +177,31 @@ impl Vault {
         Ok(fs::write(p, content)?)
     }
 
+    /// 파일을 지운다 (폴더는 거부). 볼트 밖/루트 경로는 거부. 호출자가 `refresh()` 할 것.
+    pub fn delete_file(&self, rel: &str) -> Result<()> {
+        let p = self.abs_path(rel)?;
+        if p == self.root || !p.is_file() {
+            return Err(LeafError::new(ErrorKind::InvalidPath, format!("지울 수 있는 파일이 아님: {rel}")));
+        }
+        Ok(fs::remove_file(p)?)
+    }
+
+    /// 파일 이름 바꾸기/이동. 폴더는 만든다. 대상이 이미 있으면 거부(덮어쓰지 않음).
+    /// 폴더도 옮길 수 있다. 호출자가 `refresh()` 할 것.
+    pub fn rename(&self, from: &str, to: &str) -> Result<()> {
+        let (src, dst) = (self.abs_path(from)?, self.abs_path(to)?);
+        if src == self.root || dst == self.root || !src.exists() {
+            return Err(LeafError::new(ErrorKind::InvalidPath, format!("옮길 수 없음: {from}")));
+        }
+        if dst.exists() {
+            return Err(LeafError::new(ErrorKind::InvalidPath, format!("이미 있음: {to}")));
+        }
+        if let Some(dir) = dst.parent() {
+            fs::create_dir_all(dir)?;
+        }
+        Ok(fs::rename(src, dst)?)
+    }
+
     /// 문서가 나가는 위키링크 (markdown 만). `resolved` 에 대상 상대경로가 채워진다.
     pub fn outgoing_links(&self, rel: &str) -> Result<Vec<WikiLink>> {
         let text = self.read_text(rel)?;

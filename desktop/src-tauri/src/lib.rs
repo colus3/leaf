@@ -3,10 +3,12 @@
 
 mod scheme;
 mod vault;
+mod watch;
 
 use leaf_core::{git, Backlink, Credentials, FileNode, GitStatus, LeafError, PullOutcome, SearchHit, WikiLink};
 use tauri::{async_runtime::spawn_blocking, State};
 use vault::{VaultInfo, VaultState};
+use watch::WatchState;
 
 type Res<T> = Result<T, LeafError>;
 
@@ -32,8 +34,39 @@ fn initial_vault() -> Option<String> {
 }
 
 #[tauri::command]
-fn open_vault(state: State<VaultState>, path: String) -> Res<VaultInfo> {
-    state.open(&path)
+fn open_vault(app: tauri::AppHandle, state: State<VaultState>, watch: State<WatchState>, path: String) -> Res<VaultInfo> {
+    let info = state.open(&path)?;
+    watch.start(app, std::path::PathBuf::from(&info.root));
+    Ok(info)
+}
+
+/// 새 문서를 만든다. 이미 있으면 오류. 만든 뒤 트리를 새로 스캔해서 돌려준다.
+#[tauri::command]
+fn create_text(state: State<VaultState>, path: String, content: String) -> Res<Vec<FileNode>> {
+    with_vault(&state, |v| {
+        if v.abs_path(&path)?.exists() {
+            return Err(LeafError::new(leaf_core::ErrorKind::InvalidPath, "이미 있는 문서입니다"));
+        }
+        v.write_text(&path, &content)?;
+        v.refresh()?;
+        Ok(v.tree().to_vec())
+    })
+}
+
+/// 파일을 지운다 (폴더 불가). 지운 뒤 트리를 새로 스캔해서 돌려준다.
+#[tauri::command]
+fn delete_file(state: State<VaultState>, path: String) -> Res<Vec<FileNode>> {
+    with_vault(&state, |v| {
+        v.delete_file(&path)?;
+        v.refresh()?;
+        Ok(v.tree().to_vec())
+    })
+}
+
+/// 경로 → 제목 (제목이 있는 md 전부). 모든 파일을 읽으므로 스캔 뒤 한 번만 부른다.
+#[tauri::command]
+async fn vault_titles(state: State<'_, VaultState>) -> Res<std::collections::HashMap<String, String>> {
+    with_vault(&state, |v| Ok(v.titles()))
 }
 
 #[tauri::command]
@@ -179,9 +212,10 @@ pub fn run() {
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
         .manage(VaultState::default())
+        .manage(WatchState::default())
         .register_uri_scheme_protocol("leaf", |ctx, req| scheme::handle(ctx, req))
         .invoke_handler(tauri::generate_handler![
-            initial_vault, open_vault, refresh_vault, vault_tree, home_path, resolve_wikilink, resolve_relative_link, doc_title, read_text, write_text,
+            initial_vault, open_vault, create_text, delete_file, vault_titles, refresh_vault, vault_tree, home_path, resolve_wikilink, resolve_relative_link, doc_title, read_text, write_text,
             search, backlinks, outgoing_links,
             git_save_token, git_has_token, git_status, git_clone, git_pull, git_commit, git_push, git_discard,
         ])

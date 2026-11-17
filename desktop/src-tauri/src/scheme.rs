@@ -49,7 +49,7 @@ pub fn handle<R: Runtime>(ctx: UriSchemeContext<'_, R>, req: Request<Vec<u8>>) -
     if let Some(rest) = route.strip_prefix("/vault/") {
         let Some(file) = state.abs_path(rest) else { return not_found(route) };
         let raw = query.split('&').any(|q| q == "raw");
-        return if raw { serve_raw(&file) } else { serve_document(&file, &origin) };
+        return if raw { serve_raw(&file) } else { serve_document(app, &file, &origin) };
     }
     if let Some(rest) = route.strip_prefix("/wikilink/") {
         let Some(rel) = state.resolve_wikilink(rest) else { return not_found(route) };
@@ -105,10 +105,10 @@ fn kind_of(file: &Path) -> Kind {
 }
 
 /// md·텍스트는 렌더링 껍데기로 감싸고, HTML은 브리지만 주입해서, 나머지는 그대로 보낸다.
-fn serve_document(file: &Path, origin: &str) -> Response<Vec<u8>> {
+fn serve_document<R: Runtime>(app: &AppHandle<R>, file: &Path, origin: &str) -> Response<Vec<u8>> {
     match kind_of(file) {
-        Kind::Markdown => shell(file, origin, "markdown", None),
-        Kind::Code(lang) => shell(file, origin, "code", lang),
+        Kind::Markdown => shell(app, file, origin, "markdown", None),
+        Kind::Code(lang) => shell(app, file, origin, "code", lang),
         Kind::Html => match std::fs::read(file) {
             Ok(bytes) => {
                 let html = String::from_utf8_lossy(&bytes).into_owned();
@@ -120,7 +120,7 @@ fn serve_document(file: &Path, origin: &str) -> Response<Vec<u8>> {
     }
 }
 
-fn shell(file: &Path, origin: &str, mode: &str, language: Option<String>) -> Response<Vec<u8>> {
+fn shell<R: Runtime>(app: &AppHandle<R>, file: &Path, origin: &str, mode: &str, language: Option<String>) -> Response<Vec<u8>> {
     let Ok(bytes) = std::fs::read(file) else { return not_found(&file.to_string_lossy()) };
     let source = String::from_utf8_lossy(&bytes).into_owned();
     let leaf = serde_json::json!({
@@ -130,6 +130,8 @@ fn shell(file: &Path, origin: &str, mode: &str, language: Option<String>) -> Res
         // 경로 prefix 라우팅에 맞춘 URL 접두어 (leaf.js가 읽는다)
         "appBase": format!("{origin}/app/"),
         "wikilinkBase": format!("{origin}/wikilink/"),
+        // 볼트 파일 목록: 렌더러가 없는 위키링크에 a.wikilink.missing을 붙인다.
+        "pages": app.state::<VaultState>().lock().as_ref().map(|v| v.files().iter().map(|f| f.path.clone()).collect::<Vec<_>>()),
     });
     // 문서 안의 </script>가 태그를 닫지 못하게 "<"를 이스케이프한다.
     let json = leaf.to_string().replace('<', "\\u003c");

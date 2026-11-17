@@ -53,6 +53,7 @@ shared/samples/    렌더러·앱 확인용 샘플 볼트 (llm-wiki)
 - `leaf://wikilink/<이름>` — 이름으로 파일을 찾음 (`![[이미지.png]]` 임베드, `[[문서#헤딩]]` 링크)
 - HTML 껍데기는 `window.LEAF = {mode: "markdown"|"code", source, language, appBase?, wikilinkBase?}`를 넣고 vendor 스크립트와 `leaf.js`를 로드한다 (`ios/Leaf/Rendering/RenderPage.swift`)
   - `appBase`: 번들 파일 접두어(기본: `leaf.js`가 있는 디렉토리), `wikilinkBase`: 위키링크 접두어(기본: `leaf://wikilink/`). 상세는 `design/README.md`
+  - `pages`(볼트 상대경로 배열) 또는 `exists(name)`: 주면 없는 위키링크에 `a.wikilink.missing`이 붙는다. 앱은 이 링크 클릭 시 새 문서 만들기를 제안한다
 - 링크 클릭은 앱이 가로채서 앱 내 탐색으로 처리하고, http(s)는 외부 브라우저로 연다
 - 헤딩 id는 `leaf.js`의 `slugify`가 만들며 `[[문서#헤딩]]` 앵커도 같은 함수를 쓴다
 

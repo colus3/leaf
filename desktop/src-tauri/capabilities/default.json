@@ -3,5 +3,5 @@
   "identifier": "default",
   "description": "메인 창 권한",
   "windows": ["main"],
-  "permissions": ["core:default", "dialog:allow-open", "opener:allow-open-url"]
+  "permissions": ["core:default", "dialog:allow-open", "dialog:allow-ask", "opener:allow-open-url"]
 }

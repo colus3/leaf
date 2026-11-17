@@ -6,8 +6,15 @@ struct SidebarView: View {
     @State private var contentHits: [SearchHit] = []
 
     var body: some View {
+        @Bindable var workspace = workspace
         List(selection: selection) {
             if query.isEmpty {
+                if workspace.homeURL != nil || workspace.logURL != nil {
+                    Section {
+                        if let home = workspace.homeURL { pinnedRow("홈", systemImage: "house", url: home) }
+                        if let log = workspace.logURL { pinnedRow("변경 기록", systemImage: "clock.arrow.circlepath", url: log) }
+                    }
+                }
                 OutlineGroup(workspace.tree, children: \.children) { node in
                     row(node)
                 }
@@ -31,7 +38,7 @@ struct SidebarView: View {
         .scrollContentBackground(.hidden)
         .background(LeafColor.sidebar)
         .safeAreaInset(edge: .bottom, spacing: 0) { SyncStatusBar() }
-        .searchable(text: $query, placement: .sidebar, prompt: "파일 이름·본문 검색")
+        .searchable(text: $query, isPresented: $workspace.isSearchPresented, placement: .sidebar, prompt: "파일 이름·본문 검색")
         .task(id: query) {
             // 입력이 멈춘 뒤에만 본문을 검색한다.
             guard !query.isEmpty else { contentHits = []; return }
@@ -85,7 +92,7 @@ struct SidebarView: View {
         Label {
             VStack(alignment: .leading, spacing: 1) {
                 HStack(spacing: LeafSpace.sm) {
-                    Text(node.kind == .markdown ? node.url.deletingPathExtension().lastPathComponent : node.name)
+                    Text(displayName(node))
                         .lineLimit(1)
                     if let color = changeColor(node) {
                         Circle().fill(color).frame(width: 6, height: 6)
@@ -105,6 +112,21 @@ struct SidebarView: View {
         .foregroundStyle(node.kind.isViewable || node.isDirectory ? LeafColor.fg : LeafColor.muted)
         .listRowBackground(node.url == workspace.selection ? LeafColor.accentSoft : Color.clear)
         .tag(node.url)
+    }
+
+    private func displayName(_ node: FileNode) -> String {
+        if node.url == workspace.logURL { return "변경 기록" }
+        return node.kind == .markdown ? node.url.deletingPathExtension().lastPathComponent : node.name
+    }
+
+    private func pinnedRow(_ title: String, systemImage: String, url: URL) -> some View {
+        Label {
+            Text(title).foregroundStyle(LeafColor.fg)
+        } icon: {
+            Image(systemName: systemImage).foregroundStyle(LeafColor.accent)
+        }
+        .listRowBackground(url == workspace.selection ? LeafColor.accentSoft : Color.clear)
+        .tag(url)
     }
 
     private func hitRow(_ hit: SearchHit) -> some View {

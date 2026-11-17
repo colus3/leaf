@@ -7,10 +7,17 @@ enum RenderPage {
         case code(language: String?)
     }
 
-    static func html(source: String, mode: Mode, title: String) -> String {
-        let payload: [String: String?] = switch mode {
-        case .markdown: ["mode": "markdown", "source": source, "language": nil]
-        case .code(let language): ["mode": "code", "source": source, "language": language]
+    static func html(source: String, mode: Mode, title: String, pages: [String] = []) -> String {
+        // pages: 볼트 파일 상대경로. leaf.js가 없는 위키링크에 a.wikilink.missing을 붙이는 데 쓴다.
+        struct Payload: Encodable {
+            var mode: String
+            var source: String
+            var language: String?
+            var pages: [String]
+        }
+        let payload: Payload = switch mode {
+        case .markdown: Payload(mode: "markdown", source: source, language: nil, pages: pages)
+        case .code(let language): Payload(mode: "code", source: source, language: language, pages: pages)
         }
         // JSONEncoder는 "/"를 "\/"로 이스케이프하므로 문서 안의 </script>가 태그를 닫지 못한다.
         let json = (try? JSONEncoder().encode(payload)).map { String(decoding: $0, as: UTF8.self) } ?? "{}"

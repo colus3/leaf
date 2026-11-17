@@ -38,6 +38,8 @@ pub struct GitStatus {
 pub enum PullOutcome {
     UpToDate,
     FastForwarded,
+    /// 갈라진 기록을 충돌 없이 병합하고 merge 커밋을 만들었다
+    Merged,
 }
 
 fn callbacks<'a>(cred: Option<&'a Credentials>) -> RemoteCallbacks<'a> {
@@ -46,7 +48,7 @@ fn callbacks<'a>(cred: Option<&'a Credentials>) -> RemoteCallbacks<'a> {
     cb.credentials(move |_url, user, _allowed| {
         // 같은 자격으로 무한 재시도하지 않도록 한 번만 시도
         if tried {
-            return Err(git2::Error::from_str("인증 실패: 사용자명/토큰을 확인하세요"));
+            return Err(git2::Error::new(git2::ErrorCode::Auth, git2::ErrorClass::Http, "인증 실패: 사용자명/토큰을 확인하세요"));
         }
         tried = true;
         match cred {
@@ -65,7 +67,10 @@ pub fn clone(url: &str, dest: impl AsRef<Path>, cred: Option<&Credentials>) -> R
     Ok(())
 }
 
-/// fetch 후 fast-forward. 로컬/원격이 갈라졌으면 `Conflict` 에러 (워킹트리는 건드리지 않음).
+/// fetch 후 병합한다. 규칙은 core/README.md "pull 병합 규칙" 참고.
+/// - 최신이면 UpToDate, 원격만 앞서면 FastForwarded, 갈라졌고 충돌이 없으면 merge 커밋을 만들고 Merged.
+/// - 충돌이 있으면 `Conflict` 에러(files = 충돌 파일). 병합은 메모리에서만 하므로 작업 트리/인덱스/HEAD 는 그대로다.
+/// - 커밋 안 된 로컬 변경이 pull 로 바뀔 파일과 겹치면 `LocalChanges` 에러(files = 겹치는 파일), 아무것도 바꾸지 않는다.
 pub fn pull(dir: impl AsRef<Path>, cred: Option<&Credentials>) -> Result<PullOutcome> {
     let repo = Repository::open(dir)?;
     let head = repo.head()?;
@@ -81,22 +86,73 @@ pub fn pull(dir: impl AsRef<Path>, cred: Option<&Credentials>) -> Result<PullOut
     remote.fetch(&[&branch], Some(&mut fo), None)?;
 
     let fetch_head = repo.find_reference("FETCH_HEAD")?;
-    let fetch_commit = repo.reference_to_annotated_commit(&fetch_head)?;
-    let (analysis, _) = repo.merge_analysis(&[&fetch_commit])?;
-
+    let their_annotated = repo.reference_to_annotated_commit(&fetch_head)?;
+    let (analysis, _) = repo.merge_analysis(&[&their_annotated])?;
     if analysis.is_up_to_date() {
-        Ok(PullOutcome::UpToDate)
-    } else if analysis.is_fast_forward() {
-        let target = repo.find_object(fetch_commit.id(), None)?;
-        // 로컬 변경과 충돌하면 safe checkout 이 실패한다
-        repo.checkout_tree(&target, Some(git2::build::CheckoutBuilder::new().safe()))
-            .map_err(|e| LeafError::new(ErrorKind::Conflict, format!("로컬 변경과 충돌: {}", e.message())))?;
-        let mut r = repo.head()?;
-        r.set_target(fetch_commit.id(), "leaf: fast-forward")?;
-        Ok(PullOutcome::FastForwarded)
-    } else {
-        Err(LeafError::new(ErrorKind::Conflict, "로컬과 원격 기록이 갈라져 fast-forward 할 수 없음 (수동 병합 필요)"))
+        return Ok(PullOutcome::UpToDate);
     }
+    let theirs = repo.find_commit(their_annotated.id())?;
+    let ours = head.peel_to_commit()?;
+    let mut checkout = git2::build::CheckoutBuilder::new();
+    checkout.safe();
+
+    if analysis.is_fast_forward() {
+        check_local_changes(&repo, &ours.tree()?, &theirs.tree()?)?;
+        repo.checkout_tree(theirs.as_object(), Some(&mut checkout)).map_err(local_changes_error)?;
+        repo.head()?.set_target(theirs.id(), "leaf: fast-forward")?;
+        return Ok(PullOutcome::FastForwarded);
+    }
+
+    // 갈라짐: 메모리에서 병합해 보고 충돌이 없을 때만 작업 트리에 반영한다
+    let mut merged = repo.merge_commits(&ours, &theirs, None)?;
+    if merged.has_conflicts() {
+        let mut files: Vec<String> = merged
+            .conflicts()?
+            .filter_map(|c| c.ok())
+            .filter_map(|c| c.our.or(c.their).or(c.ancestor))
+            .map(|e| String::from_utf8_lossy(&e.path).into_owned())
+            .collect();
+        files.sort();
+        files.dedup();
+        return Err(LeafError::new(ErrorKind::Conflict, format!("병합 충돌 {}개 파일", files.len())).with_files(files));
+    }
+    let tree = repo.find_tree(merged.write_tree_to(&repo)?)?;
+    check_local_changes(&repo, &ours.tree()?, &tree)?;
+    repo.checkout_tree(tree.as_object(), Some(&mut checkout)).map_err(local_changes_error)?;
+    let sig = repo.signature().or_else(|_| Signature::now("Leaf", "leaf@localhost"))?;
+    let msg = format!("Merge remote-tracking branch 'origin/{branch}'");
+    repo.commit(Some("HEAD"), &sig, &sig, &msg, &tree, &[&ours, &theirs])?;
+    Ok(PullOutcome::Merged)
+}
+
+/// from → to 로 바뀌는 파일 중 커밋 안 된 로컬 변경(수정/untracked 포함)과 겹치는 것이 있으면 에러.
+fn check_local_changes(repo: &Repository, from: &git2::Tree, to: &git2::Tree) -> Result<()> {
+    let diff = repo.diff_tree_to_tree(Some(from), Some(to), None)?;
+    let mut changed = std::collections::HashSet::new();
+    for d in diff.deltas() {
+        for f in [d.old_file(), d.new_file()] {
+            if let Some(p) = f.path() {
+                changed.insert(p.to_string_lossy().into_owned());
+            }
+        }
+    }
+    let mut opts = StatusOptions::new();
+    opts.include_untracked(true).recurse_untracked_dirs(true);
+    let mut files: Vec<String> = repo
+        .statuses(Some(&mut opts))?
+        .iter()
+        .filter_map(|e| e.path().map(String::from))
+        .filter(|p| changed.contains(p))
+        .collect();
+    if files.is_empty() {
+        return Ok(());
+    }
+    files.sort();
+    Err(LeafError::new(ErrorKind::LocalChanges, format!("저장하지 않은 로컬 변경 {}개가 pull 과 겹침", files.len())).with_files(files))
+}
+
+fn local_changes_error(e: git2::Error) -> LeafError {
+    LeafError::new(ErrorKind::LocalChanges, format!("로컬 변경과 겹침: {}", e.message()))
 }
 
 pub fn status(dir: impl AsRef<Path>) -> Result<GitStatus> {

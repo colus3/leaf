@@ -130,3 +130,11 @@ input:focus, textarea:focus { outline: 2px solid var(--leaf-accent-soft); border
 .dialog .err { color: var(--leaf-red); }
 
 .hit mark { background: var(--leaf-mark); color: inherit; border-radius: 2px; }
+
+#banner {
+  display: flex; align-items: center; gap: var(--leaf-space-sm); padding: 6px var(--leaf-space-md);
+  background: color-mix(in srgb, var(--leaf-orange) 22%, var(--leaf-bg)); border-bottom: 1px solid var(--leaf-border);
+}
+#banner span { flex: 1; }
+.dialog .err { white-space: pre-wrap; }
+.row.pin-end { border-bottom: 1px solid var(--leaf-border); border-radius: 0; margin-bottom: var(--leaf-space-xs); }
