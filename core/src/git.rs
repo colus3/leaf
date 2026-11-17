@@ -42,6 +42,20 @@ pub enum PullOutcome {
     Merged,
 }
 
+/// 사용자의 전역/시스템 git 설정(url.insteadOf 로 URL 에 토큰 삽입, credential helper 등)을 읽지 않게 한다.
+/// 읽으면 인자로 받은 자격 증명이 무시되거나(잘못된 토큰으로도 성공) 앱마다 동작이 달라진다.
+/// 프로세스 전역 설정이라 한 번만 하고, 모든 git 함수가 시작할 때 호출한다.
+fn isolate_config() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        use git2::{opts::set_search_path, ConfigLevel};
+        for level in [ConfigLevel::System, ConfigLevel::Global, ConfigLevel::XDG, ConfigLevel::ProgramData] {
+            // SAFETY: libgit2 전역 옵션이며 다른 git2 호출이 시작되기 전에 한 번만 설정한다.
+            let _ = unsafe { set_search_path(level, "") };
+        }
+    });
+}
+
 fn callbacks<'a>(cred: Option<&'a Credentials>) -> RemoteCallbacks<'a> {
     let mut cb = RemoteCallbacks::new();
     let mut tried = false;
@@ -61,6 +75,7 @@ fn callbacks<'a>(cred: Option<&'a Credentials>) -> RemoteCallbacks<'a> {
 
 /// 저장소 clone. `dest` 는 없거나 빈 폴더여야 한다.
 pub fn clone(url: &str, dest: impl AsRef<Path>, cred: Option<&Credentials>) -> Result<()> {
+    isolate_config();
     let mut fo = FetchOptions::new();
     fo.remote_callbacks(callbacks(cred));
     RepoBuilder::new().fetch_options(fo).clone(url, dest.as_ref())?;
@@ -72,6 +87,7 @@ pub fn clone(url: &str, dest: impl AsRef<Path>, cred: Option<&Credentials>) -> R
 /// - 충돌이 있으면 `Conflict` 에러(files = 충돌 파일). 병합은 메모리에서만 하므로 작업 트리/인덱스/HEAD 는 그대로다.
 /// - 커밋 안 된 로컬 변경이 pull 로 바뀔 파일과 겹치면 `LocalChanges` 에러(files = 겹치는 파일), 아무것도 바꾸지 않는다.
 pub fn pull(dir: impl AsRef<Path>, cred: Option<&Credentials>) -> Result<PullOutcome> {
+    isolate_config();
     let repo = Repository::open(dir)?;
     let head = repo.head()?;
     let branch = head
@@ -156,6 +172,7 @@ fn local_changes_error(e: git2::Error) -> LeafError {
 }
 
 pub fn status(dir: impl AsRef<Path>) -> Result<GitStatus> {
+    isolate_config();
     let repo = Repository::open(dir)?;
     let mut opts = StatusOptions::new();
     opts.include_untracked(true).recurse_untracked_dirs(true);
@@ -207,6 +224,7 @@ pub fn status(dir: impl AsRef<Path>) -> Result<GitStatus> {
 /// 전체 변경을 add 하고 커밋한다. 반환값은 커밋 id (hex).
 /// author 가 None 이면 git config(user.name/email), 그것도 없으면 "Leaf <leaf@localhost>".
 pub fn commit_all(dir: impl AsRef<Path>, message: &str, author: Option<(&str, &str)>) -> Result<String> {
+    isolate_config();
     let repo = Repository::open(dir)?;
     let mut index = repo.index()?;
     index.add_all(["*"].iter(), git2::IndexAddOption::DEFAULT, None)?;
@@ -232,6 +250,7 @@ pub fn commit_all(dir: impl AsRef<Path>, message: &str, author: Option<(&str, &s
 
 /// 현재 브랜치를 origin 으로 push. 원격이 앞서 있으면 거부 에러.
 pub fn push(dir: impl AsRef<Path>, cred: Option<&Credentials>) -> Result<()> {
+    isolate_config();
     let repo = Repository::open(dir)?;
     let head = repo.head()?;
     let refname = head.name().ok_or_else(|| LeafError::new(ErrorKind::Git, "HEAD 이름 없음"))?.to_string();
@@ -256,6 +275,7 @@ pub fn push(dir: impl AsRef<Path>, cred: Option<&Credentials>) -> Result<()> {
 
 /// 로컬 변경을 모두 버리고 HEAD 로 되돌린다 (앱의 "변경 취소"용).
 pub fn discard_changes(dir: impl AsRef<Path>) -> Result<()> {
+    isolate_config();
     let repo = Repository::open(dir)?;
     let obj = repo.head()?.peel(git2::ObjectType::Commit)?;
     repo.reset(&obj, ResetType::Hard, None)?;

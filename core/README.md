@@ -64,3 +64,9 @@ Rust 핵심 라이브러리 `leaf-core` (볼트 스캔, 위키링크, 검색, gi
 
 에러(`LeafError`)에는 `kind` + `message` + `files`(충돌/겹침 파일 상대경로, 없으면 빈 배열)가 있다.
 `push` 가 원격이 앞서 있어 거부되면 `conflict`(files 없음): 앱은 pull 을 먼저 하게 안내한다.
+
+## git 설정 격리 (core · iOS 공통 원칙)
+
+- core 는 사용자의 시스템/전역 git 설정(`~/.gitconfig`, XDG, ProgramData)을 읽지 않는다 (git 함수 첫 호출 때 libgit2 검색 경로를 비운다). 저장소 로컬 `.git/config` 는 읽는다.
+- 이유: 전역 `url.<토큰 포함 URL>.insteadOf` 가 있으면 libgit2 가 URL 로 인증을 해서 인자로 받은 자격 증명이 무시된다 (잘못된 토큰으로도 clone/pull 이 성공하는 버그를 실제로 만났다). 앱마다 사용자 설정에 따라 동작이 달라지는 것도 막는다.
+- 결과: `commit_all` 의 author 를 None 으로 주면 사용자의 `user.name/email` 이 아니라 저장소 로컬 설정, 없으면 `Leaf <leaf@localhost>` 를 쓴다. 앱은 author 를 직접 넘기는 것이 좋다. credential helper 도 쓰지 않는다: 인증은 항상 인자(`Credentials`)로만.

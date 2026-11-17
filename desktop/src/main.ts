@@ -25,6 +25,7 @@ const $ = <T extends HTMLElement>(id: string) => document.getElementById(id) as 
 const ORIGIN = navigator.userAgent.includes("Windows") ? "http://leaf.localhost" : "leaf://localhost";
 const LAST_VAULT_KEY = "leaf.lastVault";
 const USERNAME_KEY = "leaf.gitUser";
+const AUTHOR_KEY = "leaf.gitAuthor"; // "이름\n이메일"
 const TREE_TITLES_KEY = "leaf.treeTitles";
 
 function docURL(path: string, hash = "", bust = false): string {
@@ -587,6 +588,8 @@ function openGitDialog() {
       <h3>동기화 <span class="muted" style="padding:0"></span></h3>
       <ul></ul>
       <label>커밋 메시지<input id="g-msg"></label>
+      <label>커밋 작성자 이름<input id="g-author" placeholder="비우면 Leaf"></label>
+      <label>커밋 작성자 이메일<input id="g-email" placeholder="비우면 leaf@localhost"></label>
       <label>사용자명 (HTTPS)<input id="g-user"></label>
       <label>개인 액세스 토큰 (PAT, OS 키체인에 저장)<input id="g-token" type="password" placeholder="비워 두면 저장된 토큰 사용"></label>
       <div class="err" id="g-err"></div>
@@ -616,6 +619,9 @@ function openGitDialog() {
     const user = box.querySelector<HTMLInputElement>("#g-user")!;
     user.value = gitUser();
     const token = box.querySelector<HTMLInputElement>("#g-token")!;
+    const author = box.querySelector<HTMLInputElement>("#g-author")!;
+    const email = box.querySelector<HTMLInputElement>("#g-email")!;
+    [author.value, email.value] = (localStorage.getItem(AUTHOR_KEY) ?? "\n").split("\n");
     const err = box.querySelector<HTMLElement>("#g-err")!;
     const buttons = box.querySelectorAll<HTMLButtonElement>(".buttons:not(#g-extra) button");
     const extra = box.querySelector<HTMLElement>("#g-extra")!;
@@ -656,7 +662,8 @@ function openGitDialog() {
       return r === "merged" ? "원격 변경을 병합했습니다." : "원격 변경을 가져왔습니다.";
     }));
     box.querySelector("#g-commit")!.addEventListener("click", () => run("커밋 중…", async () => {
-      await invoke("git_commit", { message: msg.value.trim() });
+      localStorage.setItem(AUTHOR_KEY, `${author.value}\n${email.value}`);
+      await invoke("git_commit", { message: msg.value.trim(), authorName: author.value, authorEmail: email.value });
       return "커밋했습니다. 보내기(push)를 누르면 원격에 반영됩니다.";
     }));
     box.querySelector("#g-push")!.addEventListener("click", () => run("보내는 중…", async () => {

@@ -191,8 +191,11 @@ async fn git_pull(state: State<'_, VaultState>, username: String) -> Res<PullOut
 }
 
 #[tauri::command]
-fn git_commit(state: State<VaultState>, message: String) -> Res<String> {
-    git::commit_all(root_of(&state)?, &message, None)
+fn git_commit(state: State<VaultState>, message: String, author_name: String, author_email: String) -> Res<String> {
+    // core는 전역 git 설정을 읽지 않으므로 작성자는 앱이 넘긴다. 비어 있으면 core 기본값을 쓴다.
+    let author = (!author_name.trim().is_empty() && !author_email.trim().is_empty())
+        .then(|| (author_name.trim().to_string(), author_email.trim().to_string()));
+    git::commit_all(root_of(&state)?, &message, author.as_ref().map(|(n, e)| (n.as_str(), e.as_str())))
 }
 
 #[tauri::command]
