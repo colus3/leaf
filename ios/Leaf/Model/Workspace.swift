@@ -52,6 +52,14 @@ final class Workspace {
         sync.onFilesChanged = { [weak self] in self?.rescan() }
         watcher.onChange = { [weak self] in self?.rescan() }
         #if DEBUG
+        // 개발용: `-LeafReset YES`면 저장된 볼트와 복제한 볼트(Documents/Vaults)를 지우고 빈 상태로 시작한다.
+        if UserDefaults.standard.bool(forKey: "LeafReset") {
+            UserDefaults.standard.removeObject(forKey: Self.bookmarkKey)
+            if let docs = try? FileManager.default.url(for: .documentDirectory, in: .userDomainMask, appropriateFor: nil, create: false) {
+                try? FileManager.default.removeItem(at: docs.appending(path: "Vaults"))
+            }
+            return
+        }
         // 개발용: `-LeafOpenVault <경로>` 실행 인자로 폴더를 바로 연다.
         if let path = UserDefaults.standard.string(forKey: "LeafOpenVault") {
             open(folder: URL(filePath: path, directoryHint: .isDirectory))

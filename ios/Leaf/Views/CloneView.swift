@@ -42,6 +42,14 @@ struct CloneView: View {
                     Section { HStack { ProgressView(); Text("복제 중…").foregroundStyle(.secondary) } }
                 }
             }
+            #if DEBUG
+            // UI 테스트용: 환경변수로 사용자·토큰을 미리 채운다 (토큰을 타이핑 로그에 남기지 않기 위해).
+            .onAppear {
+                let env = ProcessInfo.processInfo.environment
+                if let user = env["LEAF_TEST_USER"] { username = user }
+                if let token = env["LEAF_TEST_TOKEN"] { self.token = token }
+            }
+            #endif
             .navigationTitle("저장소 복제")
             #if os(iOS)
             .navigationBarTitleDisplayMode(.inline)

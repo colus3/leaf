@@ -92,11 +92,87 @@ final class ScreenTests: XCTestCase {
         shot("\(isPad ? "pad" : "phone")-sidebar")
     }
 
+    func testEditToolbarWithKeyboard() throws {
+        try launch()
+        guard !isPad else { throw XCTSkip("iPhone 전용") }
+        app.buttons["편집"].tap()
+        let editor = app.textViews.firstMatch
+        XCTAssertTrue(editor.waitForExistence(timeout: 10))
+        editor.tap()
+        sleep(1)
+        shot("phone-edit-keyboard")
+        print("NAVBAR", app.navigationBars.firstMatch.debugDescription)
+    }
+
     func testTabs() throws {
         try launch()
         guard !isPad else { throw XCTSkip("iPhone 전용") }
         app.buttons["백링크"].tap()
         sleep(2)
         shot("phone-backlinks-tab")
+    }
+}
+
+/// 실제 GitHub 저장소로 clone → 동기화 시트 → 편집 → Commit+Push를 앱 UI로 확인한다.
+/// 토큰은 환경변수(TEST_RUNNER_LEAF_TEST_TOKEN)로만 앱에 전달하고, 화면에서는 SecureField로 가려진다.
+final class RemoteFlowTests: XCTestCase {
+    func testCloneEditPush() throws {
+        let env = ProcessInfo.processInfo.environment
+        guard let token = env["LEAF_TEST_TOKEN"], !token.isEmpty, let dir = env["LEAF_SHOT_DIR"] else {
+            throw XCTSkip("LEAF_TEST_TOKEN / LEAF_SHOT_DIR 환경변수가 없습니다")
+        }
+        let app = XCUIApplication()
+        app.launchEnvironment["LEAF_TEST_TOKEN"] = token
+        app.launchEnvironment["LEAF_TEST_USER"] = "colus3"
+        app.launchArguments = ["-LeafReset", "YES", "-gitAuthorName", "Leaf Test", "-gitAuthorEmail", "leaf-test@example.invalid"]
+        app.launch()
+
+        func shot(_ name: String) {
+            try? XCUIScreen.main.screenshot().pngRepresentation.write(to: URL(filePath: dir).appending(path: "remote-" + name + ".png"))
+        }
+
+        // 배지가 붙으면 라벨이 "1, 동기화" 처럼 바뀌므로 CONTAINS로 찾는다.
+        let syncTab = app.buttons.matching(NSPredicate(format: "label CONTAINS %@", "동기화")).firstMatch
+        // 1) clone
+        let cloneButton = app.buttons["저장소 복제"].firstMatch
+        XCTAssertTrue(cloneButton.waitForExistence(timeout: 10))
+        cloneButton.tap()
+        let urlField = app.textFields["https://github.com/user/wiki.git"]
+        XCTAssertTrue(urlField.waitForExistence(timeout: 5))
+        urlField.tap()
+        urlField.typeText("https://github.com/colus3/leaf-test-vault.git")
+        shot("1-clone-form")
+        app.buttons["복제"].tap()
+        XCTAssertTrue(syncTab.waitForExistence(timeout: 90), "clone 후 git 볼트가 열려야 한다")
+        sleep(3)
+        shot("2-cloned-home")
+
+        // 2) 동기화 시트: 브랜치, 변경 없음
+        syncTab.tap()
+        XCTAssertTrue(app.staticTexts["브랜치"].waitForExistence(timeout: 10))
+        shot("3-sync-clean")
+        app.buttons["완료"].tap()
+
+        // 3) 편집
+        app.buttons["편집"].tap()
+        let editor = app.textViews.firstMatch
+        XCTAssertTrue(editor.waitForExistence(timeout: 10))
+        editor.tap()
+        editor.typeText("\n\niOS UI 테스트 \(Int(Date().timeIntervalSince1970))\n")
+        sleep(2)
+        shot("4-edited")
+        if !app.buttons["읽기"].exists { print("NAVBAR", app.navigationBars.firstMatch.debugDescription) }
+        app.buttons["읽기"].tap()
+        sleep(2)
+
+        shot("4b-after-read")
+        // 4) 변경 목록 + Commit+Push
+        syncTab.tap()
+        XCTAssertTrue(app.staticTexts["변경된 파일 (1)"].waitForExistence(timeout: 10))
+        shot("5-sync-dirty")
+        app.buttons["Commit + Push"].tap()
+        let done = app.staticTexts["commit하고 push했습니다."]
+        XCTAssertTrue(done.waitForExistence(timeout: 60), "push가 성공해야 한다")
+        shot("6-pushed")
     }
 }

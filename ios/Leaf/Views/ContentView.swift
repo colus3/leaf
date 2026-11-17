@@ -46,11 +46,14 @@ struct ContentView: View {
                 }
             }
             .toolbar {
-                ToolbarItemGroup(placement: .navigation) {
-                    Button("뒤로", systemImage: "chevron.backward") { workspace.goBack() }
-                        .disabled(!workspace.canGoBack)
-                    Button("앞으로", systemImage: "chevron.forward") { workspace.goForward() }
-                        .disabled(!workspace.canGoForward)
+                // iPhone은 툴바가 좁아 [편집/읽기]가 "더 보기" 메뉴로 밀리므로 이력 이동 버튼은 넓은 화면에서만 둔다.
+                if sizeClass != .compact {
+                    ToolbarItemGroup(placement: .navigation) {
+                        Button("뒤로", systemImage: "chevron.backward") { workspace.goBack() }
+                            .disabled(!workspace.canGoBack)
+                        Button("앞으로", systemImage: "chevron.forward") { workspace.goForward() }
+                            .disabled(!workspace.canGoForward)
+                    }
                 }
                 ToolbarItemGroup(placement: .primaryAction) {
                     if workspace.canEditSelection {
