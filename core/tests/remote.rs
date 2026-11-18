@@ -106,3 +106,18 @@ fn 실제_원격_시나리오() {
         assert_eq!(e.kind, ErrorKind::Network, "{e}");
     });
 }
+
+/// TLS(https) 동작 확인: 공개 저장소를 인증 없이 clone 한다. 토큰 불필요.
+/// 실행: cargo test -p leaf-core --test remote -- --ignored https_공개_저장소_clone
+#[test]
+#[ignore]
+fn https_공개_저장소_clone() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dest = tmp.path().join("pub");
+    step("공개 저장소 https clone", || {
+        git::clone("https://github.com/libgit2/TestGitRepository.git", &dest, None).unwrap()
+    });
+    assert!(dest.join(".git").exists());
+    assert!(git::status(&dest).unwrap().entries.is_empty());
+    assert_eq!(git::pull(&dest, None).unwrap(), git::PullOutcome::UpToDate);
+}
