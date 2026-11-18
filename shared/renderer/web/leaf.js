@@ -224,9 +224,11 @@
     };
     const isMarkdown = p => /\.(md|markdown)$/i.test(p);
     let exists = typeof LEAF.exists === 'function' ? LEAF.exists : null;
-    if (!exists && Array.isArray(LEAF.pages)) {
+    if (!exists && (Array.isArray(LEAF.pages) || Array.isArray(LEAF.aliases))) {
       const set = new Set();
-      for (const file of LEAF.pages) {
+      // frontmatter aliases: 접미사·확장자 변형 없이 정규화한 별칭 그대로가 키 (core 규칙)
+      for (const alias of LEAF.aliases || []) set.add(key(alias));
+      for (const file of LEAF.pages || []) {
         const full = key(file);
         const parts = full.split('/');
         for (let i = 0; i < parts.length; i++) {      // 경로의 모든 접미사 (/ 경계)

@@ -269,3 +269,206 @@ fn git_오류_구분() {
     let e = git::clone("http://127.0.0.1:1/x.git", tmp.path().join("c"), None).unwrap_err();
     assert_eq!(e.kind, ErrorKind::Network, "{e}");
 }
+
+#[test]
+fn 원격_url_정규화() {
+    use git::normalize_remote_url as n;
+    let want = "https://github.com/owner/repo.git";
+    for u in [
+        "git@github.com:owner/repo.git", "git@github.com:owner/repo", "ssh://git@github.com/owner/repo",
+        "ssh://git@github.com:22/owner/repo.git", "github.com/owner/repo", "https://github.com/owner/repo",
+        "https://github.com/owner/repo/", "https://github.com/owner/repo/tree/main", "https://github.com/owner/repo/blob/main/a.md?plain=1#L3",
+        "http://github.com/owner/repo.git", "  https://www.github.com/owner/repo.git  ", "https://user:tok@github.com/owner/repo.git",
+        "HTTPS://GitHub.com/owner/repo",
+    ] {
+        assert_eq!(n(u), want, "{u}");
+    }
+    // 다른 호스트: SSH 만 https 로
+    assert_eq!(n("git@gitlab.com:group/sub/repo.git"), "https://gitlab.com/group/sub/repo.git");
+    assert_eq!(n("ssh://git@bitbucket.org:2222/team/repo.git"), "https://bitbucket.org/team/repo.git");
+    assert_eq!(n("https://gitlab.com/group/repo"), "https://gitlab.com/group/repo");
+    assert_eq!(n("gitlab.com/group/repo"), "gitlab.com/group/repo");
+    // 그대로 두는 값
+    for u in ["/tmp/origin.git", "./origin.git", "file:///tmp/o.git", "C:\\repo", "", "https://github.com/owner", "not a url"] {
+        assert_eq!(n(u), u.trim(), "{u}");
+    }
+}
+
+#[test]
+fn 호스팅_판별() {
+    use leaf_core::ProviderKind;
+    let p = git::provider_for_url("git@github.com:colus3/leaf-test-vault.git");
+    assert_eq!(p.kind, ProviderKind::Github);
+    assert_eq!((p.host.as_str(), p.owner.as_deref(), p.repo.as_deref()), ("github.com", Some("colus3"), Some("leaf-test-vault")));
+    assert_eq!(p.token_url.as_deref(), Some("https://github.com/settings/personal-access-tokens/new"));
+    assert_eq!(p.username_hint.as_deref(), Some("git"));
+    assert_eq!(p.https_url, "https://github.com/colus3/leaf-test-vault.git");
+    assert_eq!(git::provider_for_url("https://me@github.com/o/r").username_hint.as_deref(), Some("me"));
+    let g = git::provider_for_url("https://gitlab.example.com:8443/a/b/c.git");
+    assert_eq!(g.kind, ProviderKind::Generic);
+    assert_eq!((g.host.as_str(), g.owner.as_deref(), g.repo.as_deref()), ("gitlab.example.com", Some("a/b"), Some("c")));
+    assert!(g.token_url.is_none());
+    let none = git::provider_for_url("/tmp/x.git");
+    assert!(none.host.is_empty() && none.owner.is_none());
+}
+
+#[test]
+fn origin_읽기와_바꾸기() {
+    let tmp = tempfile::tempdir().unwrap();
+    assert!(git::remote_url(tmp.path()).is_none());
+    let repo = git2::Repository::init(tmp.path()).unwrap();
+    assert!(git::remote_url(tmp.path()).is_none());
+    assert_eq!(git::set_remote_url(tmp.path(), "x").unwrap_err().kind, ErrorKind::Git);
+    repo.remote("origin", "git@github.com:o/r.git").unwrap();
+    assert_eq!(git::remote_url(tmp.path()).as_deref(), Some("git@github.com:o/r.git"));
+    git::set_remote_url(tmp.path(), &git::normalize_remote_url("git@github.com:o/r.git")).unwrap();
+    assert_eq!(git::remote_url(tmp.path()).as_deref(), Some("https://github.com/o/r.git"));
+}
+
+#[test]
+fn frontmatter_aliases() {
+    use leaf_core::title::extract_aliases as al;
+    assert_eq!(al("---\naliases: [트랜스포머, \"T 모델\"]\n---\n"), vec!["트랜스포머", "T 모델"]);
+    assert_eq!(al("---\nalias: 하나\n---\n"), vec!["하나"]);
+    assert_eq!(al("---\ntitle: x\naliases:\n  - a\n  - 'b c'\ntags: [t]\n---\n"), vec!["a", "b c"]);
+    assert!(al("aliases: [x]\n").is_empty(), "frontmatter 밖은 무시");
+
+    let v = sample();
+    assert_eq!(v.resolve_wikilink("트랜스포머").as_deref(), Some("wiki/concepts/Transformer.md"));
+    assert!(v.aliases().iter().any(|(a, p)| a == "트랜스포머" && p == "wiki/concepts/Transformer.md"));
+    assert!(v.outgoing_links("wiki/Syntax.md").unwrap().iter().all(|l| l.target != "트랜스포머" || l.resolved.is_some()));
+
+    let (_d, v) = mk(&[
+        ("Foo.md", "---\naliases: [Bar]\n---\n"),            // Foo.md 가 별칭 Bar 를 가짐
+        ("Bar.md", ""),                                      // 파일 이름 Bar 가 별칭보다 우선
+        ("z/Deep.md", "---\naliases: [Dup, Alias]\n---\n"),
+        ("a/Shallow.md", "---\naliases: [Dup]\n---\n"),      // 같은 별칭: 얕은 경로, 같은 깊이면 경로 순
+        ("src.md", "[[Alias]] [[Dup#h|표시]] [[Bar]]"),
+    ]);
+    assert_eq!(v.resolve_wikilink("bar").as_deref(), Some("Bar.md"));
+    assert_eq!(v.resolve_wikilink(" alias ").as_deref(), Some("z/Deep.md"));
+    assert_eq!(v.resolve_wikilink("Dup").as_deref(), Some("a/Shallow.md"));
+    assert_eq!(v.backlinks("z/Deep.md").len(), 1);
+    assert_eq!(v.backlinks("Foo.md").len(), 0);
+    assert!(v.outgoing_links("src.md").unwrap().iter().all(|l| l.resolved.is_some()));
+}
+
+fn sync_author() -> Option<(&'static str, &'static str)> {
+    Some(("t", "t@t"))
+}
+
+#[test]
+fn sync_변경없음과_기본_흐름() {
+    let (_t, a, b) = two_clones();
+    // 변경 없음
+    let o = git::sync(&b, None, sync_author(), None).unwrap();
+    assert!(!o.committed && !o.merged && o.received_files == 0 && o.pushed_commits == 0);
+    // 로컬 변경 2개 -> 기본 메시지로 커밋 + push
+    std::fs::write(b.join("p.md"), "p\n").unwrap();
+    std::fs::write(b.join("q.md"), "q\n").unwrap();
+    let o = git::sync(&b, None, sync_author(), None).unwrap();
+    assert!(o.committed && o.pushed_commits == 1 && o.received_files == 0);
+    let repo = git2::Repository::open(&b).unwrap();
+    assert_eq!(repo.head().unwrap().peel_to_commit().unwrap().message().unwrap(), "Update 2 files");
+    // a 가 받기
+    let o = git::sync(&a, None, sync_author(), Some("메시지")).unwrap();
+    assert!(!o.committed && o.received_files == 2 && o.pushed_commits == 0 && !o.merged);
+}
+
+#[test]
+fn sync_갈라지면_병합하고_보낸다() {
+    let (_t, a, b) = two_clones();
+    commit_push(&a, "x.md", "1\n2\n3\nA\n");
+    std::fs::write(b.join("new.md"), "n\n").unwrap();
+    let o = git::sync(&b, None, sync_author(), Some("내 변경")).unwrap();
+    assert!(o.committed && o.merged && o.received_files == 1 && o.pushed_commits == 2, "{o:?}");
+    // 원격에 반영됐는지: a 가 받으면 new.md 가 있다
+    git::sync(&a, None, sync_author(), None).unwrap();
+    assert!(a.join("new.md").exists());
+}
+
+#[test]
+fn sync_push_거절_후_재시도() {
+    let (t, a, b) = two_clones();
+    // pull 은 최신으로 보이는데 push 직전에 원격이 앞서도록, 원격 ref 를 가로채는 대신
+    // 로컬 b 의 FETCH 이후 a 가 push 하는 경쟁을 pre-push 가 아닌 직접 시나리오로 만든다:
+    // push() 를 직접 불러 거절이 Rejected 로 오는지 확인하고, sync 는 같은 상황을 pull 후 해결한다.
+    commit_push(&a, "x.md", "1\n2\n3\nA\n");
+    std::fs::write(b.join("m.md"), "m\n").unwrap();
+    git::commit_all(&b, "m", sync_author()).unwrap();
+    let e = git::push(&b, None).unwrap_err();
+    assert_eq!(e.kind, ErrorKind::Rejected, "{e}");
+    let o = git::sync(&b, None, sync_author(), None).unwrap();
+    assert!(o.merged && o.pushed_commits >= 1);
+    let _ = t;
+}
+
+#[test]
+fn sync_충돌이면_멈추고_로컬_커밋은_남는다() {
+    let (_t, a, b) = two_clones();
+    commit_push(&a, "x.md", "A\n2\n3\n");
+    std::fs::write(b.join("x.md"), "B\n2\n3\n").unwrap();
+    let e = git::sync(&b, None, sync_author(), None).unwrap_err();
+    assert_eq!(e.kind, ErrorKind::Conflict);
+    assert_eq!(e.files, vec!["x.md".to_string()]);
+    assert_eq!(std::fs::read_to_string(b.join("x.md")).unwrap(), "B\n2\n3\n");
+    let repo = git2::Repository::open(&b).unwrap();
+    assert_eq!(repo.head().unwrap().peel_to_commit().unwrap().message().unwrap(), "Update 1 files");
+    assert!(git::status(&b).unwrap().entries.is_empty());
+}
+
+#[test]
+fn 빈_원격_clone과_첫_sync() {
+    let tmp = tempfile::tempdir().unwrap();
+    let origin = tmp.path().join("origin.git");
+    // GitHub 의 새 저장소처럼 기본 브랜치는 main
+    git2::Repository::init_bare(&origin).unwrap().set_head("refs/heads/main").unwrap();
+    let url = origin.to_str().unwrap();
+
+    // 빈 저장소 clone 성공, 로컬 브랜치는 main
+    let a = tmp.path().join("a");
+    git::clone(url, &a, None).unwrap();
+    let st = git::status(&a).unwrap();
+    assert!(st.entries.is_empty());
+    // 커밋이 없는 채로 sync: 아무 일도 없다
+    let o = git::sync(&a, None, sync_author(), None).unwrap();
+    assert!(!o.committed && o.pushed_commits == 0);
+
+    // 첫 push: pull 을 건너뛰고 push, upstream 설정
+    std::fs::write(a.join("index.md"), "# hi\n").unwrap();
+    let o = git::sync(&a, None, sync_author(), None).unwrap();
+    assert!(o.committed && o.pushed_commits == 1 && !o.merged, "{o:?}");
+    let st = git::status(&a).unwrap();
+    assert_eq!(st.branch.as_deref(), Some("main"));
+    assert_eq!((st.ahead, st.behind), (0, 0));
+    assert!(git2::Repository::open(&origin).unwrap().find_reference("refs/heads/main").is_ok());
+
+    // 다른 곳에서 clone 해서 확인, 이후 평소 sync
+    let b = tmp.path().join("b");
+    git::clone(url, &b, None).unwrap();
+    assert!(b.join("index.md").exists());
+    std::fs::write(b.join("n.md"), "n\n").unwrap();
+    git::sync(&b, None, sync_author(), None).unwrap();
+    let o = git::sync(&a, None, sync_author(), None).unwrap();
+    assert_eq!(o.received_files, 1);
+}
+
+#[test]
+fn 빈_clone_뒤_원격에_생긴_브랜치를_받는다() {
+    let tmp = tempfile::tempdir().unwrap();
+    let origin = tmp.path().join("origin.git");
+    git2::Repository::init_bare(&origin).unwrap().set_head("refs/heads/main").unwrap();
+    let url = origin.to_str().unwrap();
+    let a = tmp.path().join("a");
+    git::clone(url, &a, None).unwrap();
+    // 다른 사용자가 먼저 push (브랜치 main)
+    let b = tmp.path().join("b");
+    git::clone(url, &b, None).unwrap();
+    std::fs::write(b.join("x.md"), "x\n").unwrap();
+    git::sync(&b, None, sync_author(), None).unwrap();
+    // a 는 아직 커밋이 없다 -> sync 가 원격을 받아 온다
+    let o = git::sync(&a, None, sync_author(), None).unwrap();
+    assert_eq!(o.received_files, 1, "{o:?}");
+    assert!(a.join("x.md").exists());
+    assert_eq!(git::status(&a).unwrap().branch.as_deref(), Some("main"));
+}

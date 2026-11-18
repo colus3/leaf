@@ -143,3 +143,18 @@ body.resizing #viewer { pointer-events: none; }
 #banner span { flex: 1; }
 .dialog .err { white-space: pre-wrap; }
 .row.pin-end { border-bottom: 1px solid var(--leaf-border); border-radius: 0; margin-bottom: var(--leaf-space-xs); }
+
+.info-banner {
+  display: flex; align-items: center; gap: var(--leaf-space-sm); padding: 6px var(--leaf-space-md);
+  background: var(--leaf-accent-soft); border-bottom: 1px solid var(--leaf-border);
+}
+.info-banner span { flex: 1; }
+#git-line.gray .dot { background: var(--leaf-gray); }
+.card { background: var(--leaf-surface); border: 1px solid var(--leaf-border); border-radius: var(--leaf-radius-lg); padding: var(--leaf-space-md); display: flex; flex-direction: column; gap: 6px; }
+.auth-fail { border: 1px solid var(--leaf-red); border-radius: var(--leaf-radius-lg); padding: var(--leaf-space-md); display: flex; flex-direction: column; gap: 6px; }
+
+#git-line.warn .dot { background: var(--leaf-orange); }
+.auto-settings { display: flex; flex-direction: column; gap: 6px; }
+.auto-settings summary { cursor: pointer; color: var(--leaf-muted); margin-bottom: 6px; }
+.dialog label.check { flex-direction: row; align-items: center; gap: 8px; color: var(--leaf-fg); }
+.dialog label.check select { margin-left: auto; }

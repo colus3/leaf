@@ -75,3 +75,54 @@ impl Vault {
             .collect()
     }
 }
+
+/// frontmatter 블록(`---` 사이)의 내용. 문서 맨 앞이 `---` 줄이 아니거나 닫히지 않으면 None.
+fn frontmatter(text: &str) -> Option<&str> {
+    let text = text.trim_start_matches('\u{feff}');
+    let rest = text.strip_prefix("---\n").or_else(|| text.strip_prefix("---\r\n"))?;
+    let mut pos = 0;
+    for line in rest.split_inclusive('\n') {
+        if line.trim_end() == "---" {
+            return Some(&rest[..pos]);
+        }
+        pos += line.len();
+    }
+    None
+}
+
+fn unquote(s: &str) -> String {
+    s.trim().trim_matches(|c| c == '"' || c == '\'').trim().to_string()
+}
+
+/// frontmatter 의 `aliases`(또는 `alias`): `[a, b]`, `a`, `a, b` 한 줄 형태와 `- a` 줄 목록을 모두 읽는다.
+pub fn extract_aliases(text: &str) -> Vec<String> {
+    let Some(fm) = frontmatter(text) else { return Vec::new() };
+    let mut out = Vec::new();
+    let mut lines = fm.lines().peekable();
+    while let Some(line) = lines.next() {
+        let Some((key, value)) = line.split_once(':') else { continue };
+        if line.starts_with(char::is_whitespace) || !matches!(key.trim().to_lowercase().as_str(), "aliases" | "alias") {
+            continue;
+        }
+        let value = value.trim();
+        if value.is_empty() {
+            // 블록 목록
+            while let Some(next) = lines.peek() {
+                let t = next.trim_start();
+                if let Some(item) = t.strip_prefix("- ").or_else(|| t.strip_prefix("-").filter(|r| r.is_empty())) {
+                    out.push(unquote(item));
+                    lines.next();
+                } else if t.is_empty() {
+                    lines.next();
+                } else {
+                    break;
+                }
+            }
+        } else {
+            let inner = value.strip_prefix('[').and_then(|v| v.strip_suffix(']')).unwrap_or(value);
+            out.extend(inner.split(',').map(unquote));
+        }
+    }
+    out.retain(|a| !a.is_empty());
+    out
+}

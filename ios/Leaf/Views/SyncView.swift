@@ -4,10 +4,12 @@ import SwiftUI
 struct SyncView: View {
     @Environment(Workspace.self) private var workspace
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.openURL) private var openURL
     @State private var username = ""
     @State private var token = ""
     @State private var loadedHost: String?
     @FocusState private var isTokenFocused: Bool
+    @State private var isAutoPushConfirmShown = false
 
     var body: some View {
         let sync = workspace.sync
@@ -24,6 +26,7 @@ struct SyncView: View {
                     problemSection(sync)
                     changesSection(status)
                     commitSection(sync)
+                    autoSection(sync)
                     authSection(sync)
                     identitySection(sync)
                 }
@@ -57,11 +60,22 @@ struct SyncView: View {
                 LabeledContent("원격과 비교", value: "↑\(ahead)  ↓\(behind)")
             }
             Button {
+                sync.syncNow()
+            } label: {
+                Label("지금 동기화", systemImage: "arrow.triangle.2.circlepath")
+                    .frame(maxWidth: .infinity)
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.large)
+            .disabled(sync.isBusy)
+            Button {
                 sync.pull()
             } label: {
                 Label("Pull (원격 변경 가져오기)", systemImage: "arrow.down.circle")
+                    .frame(maxWidth: .infinity)
             }
             .buttonStyle(.bordered)
+            .controlSize(.large)
             .disabled(sync.isBusy)
             if let busy = sync.busyLabel {
                 HStack { ProgressView(); Text(busy).foregroundStyle(.secondary) }
@@ -73,6 +87,10 @@ struct SyncView: View {
                 if sync.lastFailed, sync.problemKind == .authentication {
                     Button("토큰 다시 입력") { isTokenFocused = true }
                         .buttonStyle(.bordered)
+                    if sync.remoteHost == "github.com" {
+                        Button("GitHub 토큰 만들기 ↗") { openURL(GitRemote.githubTokenURL) }
+                            .buttonStyle(.bordered)
+                    }
                 } else if sync.lastFailed, sync.problemKind == .network {
                     Button("다시 시도") { sync.pull() }
                         .buttonStyle(.bordered)
@@ -137,12 +155,78 @@ struct SyncView: View {
                 sync.commitAndPush()
             } label: {
                 Label("Commit + Push", systemImage: "arrow.up.circle")
+                    .frame(maxWidth: .infinity)
             }
             .buttonStyle(.borderedProminent)
+            .controlSize(.large)
             .disabled(sync.isBusy || ((sync.status?.isClean ?? true) && (sync.status?.ahead ?? 0) == 0))
-            Button("Commit만") { sync.commitOnly() }
-                .buttonStyle(.bordered)
+            Button { sync.commitOnly() } label: {
+                Text("Commit만").frame(maxWidth: .infinity)
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.large)
                 .disabled(sync.isBusy || (sync.status?.isClean ?? true))
+        }
+    }
+
+    private func autoSection(_ sync: SyncModel) -> some View {
+        @Bindable var sync = sync
+        let pushBinding = Binding(
+            get: { sync.auto.pushAfterSave },
+            set: { newValue in
+                if newValue { isAutoPushConfirmShown = true } else { sync.auto.pushAfterSave = false }
+            }
+        )
+        return Section {
+            Toggle(isOn: $sync.auto.pullOnActive) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("열 때와 돌아올 때 자동으로 받기")
+                    Text("앱을 열거나 다시 돌아올 때 원격의 새 문서를 가져옵니다.").font(.caption).foregroundStyle(LeafColor.muted)
+                }
+            }
+            Toggle(isOn: pushBinding) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("저장 후 자동으로 올리기")
+                    Text("저장하고 \(sync.auto.pushDelaySeconds)초 동안 더 수정하지 않으면 커밋하고 원격에 올립니다. 커밋 메시지는 자동으로 `Update …` 형식으로 만들어집니다.")
+                        .font(.caption).foregroundStyle(LeafColor.muted)
+                }
+            }
+            if sync.auto.pushAfterSave {
+                Picker("올리기까지 대기", selection: $sync.auto.pushDelaySeconds) {
+                    Text("10초").tag(10); Text("30초").tag(30); Text("1분").tag(60); Text("5분").tag(300)
+                }
+            }
+            Toggle(isOn: $sync.auto.periodicPull) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("주기적으로 받기")
+                    Text("앱이 켜져 있는 동안 \(sync.auto.periodicMinutes)분마다 새 문서를 가져옵니다.").font(.caption).foregroundStyle(LeafColor.muted)
+                }
+            }
+            if sync.auto.periodicPull {
+                Picker("간격", selection: $sync.auto.periodicMinutes) {
+                    Text("5분").tag(5); Text("15분").tag(15); Text("30분").tag(30)
+                }
+            }
+            if sync.isPaused {
+                Label("충돌로 자동 동기화가 멈췄습니다. [지금 동기화]로 다시 시도하세요.", systemImage: "pause.circle")
+                    .font(.callout).foregroundStyle(LeafColor.red)
+            } else if let failure = sync.autoFailure {
+                Label("자동 동기화 오류: \(failure). 해결 뒤 [지금 동기화]를 누르세요.", systemImage: "exclamationmark.triangle")
+                    .font(.callout).foregroundStyle(LeafColor.orange)
+            } else if sync.isOffline {
+                Label("오프라인입니다. 연결되면 다시 시도합니다.", systemImage: "wifi.slash")
+                    .font(.callout).foregroundStyle(LeafColor.muted)
+            }
+        } header: {
+            Text("자동 동기화")
+        } footer: {
+            Text("iOS는 앱이 닫혀 있을 때 동기화하지 않습니다. 앱을 열거나 돌아올 때와 앱이 켜져 있는 동안 동작합니다.")
+        }
+        .alert("저장 후 자동으로 올릴까요?", isPresented: $isAutoPushConfirmShown) {
+            Button("취소", role: .cancel) {}
+            Button("켜기") { sync.auto.pushAfterSave = true }
+        } message: {
+            Text("수정한 내용이 곧바로 원격 저장소에 올라갑니다. 문서를 쓰는 사람이 여럿이면 충돌이 생길 수 있습니다.")
         }
     }
 

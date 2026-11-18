@@ -5,11 +5,13 @@
 pub mod error;
 pub mod git;
 pub mod links;
+pub mod remote;
 pub mod search;
 pub mod title;
 pub mod vault;
 
 pub use error::{ErrorKind, LeafError, Result};
+pub use remote::{ProviderInfo, ProviderKind};
 pub use git::{Credentials, GitStatus, PullOutcome, StatusEntry};
 pub use links::{Backlink, WikiLink};
 pub use search::SearchHit;

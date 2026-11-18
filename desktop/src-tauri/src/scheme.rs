@@ -131,6 +131,8 @@ fn shell<R: Runtime>(app: &AppHandle<R>, file: &Path, origin: &str, mode: &str, 
         "appBase": format!("{origin}/app/"),
         "wikilinkBase": format!("{origin}/wikilink/"),
         // 볼트 파일 목록: 렌더러가 없는 위키링크에 a.wikilink.missing을 붙인다.
+        // frontmatter aliases(볼트 전체 합집합): 별칭으로 걸린 위키링크도 "없는 링크"로 보지 않게 한다.
+        "aliases": app.state::<VaultState>().lock().as_ref().map(|v| v.aliases().into_iter().map(|(a, _)| a).collect::<Vec<_>>()),
         "pages": app.state::<VaultState>().lock().as_ref().map(|v| v.files().iter().map(|f| f.path.clone()).collect::<Vec<_>>()),
     });
     // 문서 안의 </script>가 태그를 닫지 못하게 "<"를 이스케이프한다.

@@ -50,3 +50,38 @@ struct SampleVaultTests {
         #expect(!(snapshot.backlinks[t.standardizedFileURL] ?? []).isEmpty)
     }
 }
+
+struct AliasTests {
+    @Test func parsesAllForms() {
+        #expect(VaultScanner.aliases(in: "---\naliases: [A, \"B b\"]\n---\n") == ["A", "B b"])
+        #expect(VaultScanner.aliases(in: "---\nalias: x, y\n---\n") == ["x", "y"])
+        #expect(VaultScanner.aliases(in: "---\naliases: single\n---\n") == ["single"])
+        #expect(VaultScanner.aliases(in: "---\ntitle: t\naliases:\n  - 가\n  - '나'\nother: 1\n---\n본문") == ["가", "나"])
+        #expect(VaultScanner.aliases(in: "aliases: nope\n") == []) // frontmatter 밖은 무시
+        #expect(VaultScanner.aliases(in: "---\nx: 1\n---\naliases: [z]\n") == [])
+    }
+
+    @Test func aliasResolutionAndPriority() throws {
+        let root = FileManager.default.temporaryDirectory.appending(path: "leafalias-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: root.appending(path: "deep/er"), withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        try "---\naliases: [트랜스포머, Bar]\n---\n# Transformer\n".write(to: root.appending(path: "Transformer.md"), atomically: true, encoding: .utf8)
+        try "# Bar\n".write(to: root.appending(path: "Bar.md"), atomically: true, encoding: .utf8)
+        try "---\naliases: [공유]\n---\n".write(to: root.appending(path: "deep/er/z.md"), atomically: true, encoding: .utf8)
+        try "---\naliases: [공유]\n---\n".write(to: root.appending(path: "deep/a.md"), atomically: true, encoding: .utf8)
+        try "[[트랜스포머]] [[concepts/트랜스포머]]\n".write(to: root.appending(path: "ref.md"), atomically: true, encoding: .utf8)
+
+        let snapshot = VaultScanner.scan(root: root.resolvingSymlinksInPath())
+        let t = snapshot.files.first { $0.name == "Transformer.md" }!.url
+        // 별칭으로 해석, 경로 접미사 변형은 없음
+        #expect(VaultScanner.resolveWikilink("트랜스포머", in: snapshot.linkIndex) == t)
+        #expect(VaultScanner.resolveWikilink("concepts/트랜스포머", in: snapshot.linkIndex) == nil)
+        // 파일 이름 키가 별칭보다 우선: [[Bar]]는 Bar.md
+        #expect(VaultScanner.resolveWikilink("Bar", in: snapshot.linkIndex)?.lastPathComponent == "Bar.md")
+        // 별칭끼리는 얕은 경로 우선
+        #expect(VaultScanner.resolveWikilink("공유", in: snapshot.linkIndex)?.lastPathComponent == "a.md")
+        // 백링크에 반영
+        #expect(snapshot.backlinks[t]?.map(\.source.lastPathComponent) == ["ref.md"])
+        #expect(snapshot.aliasNames.contains("트랜스포머"))
+    }
+}

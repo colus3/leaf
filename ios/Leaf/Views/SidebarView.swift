@@ -194,14 +194,24 @@ struct SyncStatusBar: View {
     }
 
     private func summary(_ sync: SyncModel) -> (Color, String) {
+        if sync.isPaused {
+            return (LeafColor.red, "▲ 충돌 \(max(1, sync.problemFiles.count)) · 자동 동기화 멈춤")
+        }
         if sync.lastFailed, let message = sync.lastMessage {
             return (LeafColor.red, "▲ " + message.prefix(24))
         }
+        if let failure = sync.autoFailure { return (LeafColor.orange, "올리지 못함 · \(failure.prefix(20))") }
+        if sync.isOffline { return (LeafColor.gray, "○ 오프라인") }
         guard let status = sync.status else { return (LeafColor.gray, "상태 확인 중") }
         if status.changes.contains(where: { $0.kind == .conflicted }) { return (LeafColor.red, "▲ 충돌") }
         if !status.changes.isEmpty { return (LeafColor.yellow, "변경 \(status.changes.count)개") }
+        if sync.hasPendingReceive { return (LeafColor.accent, "↓ 받을 변경 있음") }
         if let behind = status.behind, behind > 0 { return (LeafColor.accent, "↓ \(behind) pull 가능") }
-        if let ahead = status.ahead, ahead > 0 { return (LeafColor.accent, "↑ \(ahead) push 가능") }
+        if let ahead = status.ahead, ahead > 0 { return (LeafColor.orange, "↑ \(ahead) push 가능") }
+        if let date = sync.lastSuccess {
+            let ago = Date().timeIntervalSince(date)
+            return (LeafColor.green, ago < 60 ? "최신 · 방금" : "최신 · \(Int(ago / 60))분 전")
+        }
         return (LeafColor.green, "동기화됨")
     }
 }

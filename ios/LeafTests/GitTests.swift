@@ -82,4 +82,42 @@ struct GitTests {
         #expect(try String(contentsOf: c.appending(path: "a.md"), encoding: .utf8) == "c local\n")
 
     }
+
+    /// sync: 로컬 변경 commit → 갈라진 원격과 병합 → push. 거절된 push는 `.rejected`.
+    @Test func syncMergesAndPushes() throws {
+        let base = FileManager.default.temporaryDirectory.appending(path: "leafsync-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: base, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: base) }
+        let bare = base.appending(path: "remote.git")
+        try LeafGit.initBare(at: bare)
+        let a = base.appending(path: "a"), b = base.appending(path: "b")
+        let id = GitIdentity(name: "T", email: "t@t")
+
+        try LeafGit.clone(url: bare.path, to: a, credentials: nil)
+        try "base\n".write(to: a.appending(path: "base.md"), atomically: true, encoding: .utf8)
+        let first = try LeafGit.sync(at: a, credentials: nil, identity: id, message: "first")
+        #expect(first.committed && first.pushedCommits == 1)
+        try LeafGit.clone(url: bare.path, to: b, credentials: nil)
+
+        // 아무것도 없으면 전부 0
+        #expect(try LeafGit.sync(at: a, credentials: nil, identity: id, message: nil) == GitSyncOutcome())
+
+        // a가 먼저 올리고, b는 다른 파일을 바꿔 sync → 병합 후 push
+        try "a\n".write(to: a.appending(path: "a.md"), atomically: true, encoding: .utf8)
+        _ = try LeafGit.sync(at: a, credentials: nil, identity: id, message: nil)
+        try "b\n".write(to: b.appending(path: "b.md"), atomically: true, encoding: .utf8)
+        let outcome = try LeafGit.sync(at: b, credentials: nil, identity: id, message: nil)
+        #expect(outcome.committed && outcome.merged && outcome.receivedFiles == 1 && outcome.pushedCommits == 2)
+        #expect(outcome.commitMessage == "Update b.md")
+
+        // pull 없이 직접 push하면 원격이 앞서 있어 rejected
+        try "a2\n".write(to: a.appending(path: "a.md"), atomically: true, encoding: .utf8)
+        try LeafGit.commitAll(at: a, message: "a2", identity: id)
+        do {
+            try LeafGit.push(at: a, credentials: nil)
+            Issue.record("원격이 앞서 있으니 거절되어야 한다")
+        } catch let error as GitError {
+            #expect(error.kind == .rejected)
+        }
+    }
 }

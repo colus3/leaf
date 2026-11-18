@@ -58,6 +58,8 @@ pub struct Vault {
     link_index: HashMap<String, String>,
     /// 정규화한 전체 상대경로 → 상대경로 (상대 markdown 링크 해석용)
     path_index: HashMap<String, String>,
+    /// frontmatter aliases: (별칭 원문, 문서 경로), 별칭/경로 순
+    aliases: Vec<(String, String)>,
 }
 
 impl Vault {
@@ -66,7 +68,7 @@ impl Vault {
         if !root.is_dir() {
             return Err(LeafError::new(ErrorKind::InvalidPath, format!("폴더가 아님: {}", root.display())));
         }
-        let mut v = Vault { root, tree: vec![], files: vec![], link_index: HashMap::new(), path_index: HashMap::new() };
+        let mut v = Vault { root, tree: vec![], files: vec![], link_index: HashMap::new(), path_index: HashMap::new(), aliases: Vec::new() };
         v.refresh()?;
         Ok(v)
     }
@@ -77,9 +79,15 @@ impl Vault {
         self.tree = scan_dir(&self.root, "", &mut files)?;
         files.sort_by(|a, b| a.path.cmp(&b.path));
         self.files = files;
-        self.link_index = build_link_index(&self.files);
+        self.aliases = collect_aliases(&self.root, &self.files);
+        self.link_index = build_link_index(&self.files, &self.aliases);
         self.path_index = self.files.iter().map(|f| (norm_key(&f.path), f.path.clone())).collect();
         Ok(())
+    }
+
+    /// 모든 문서의 frontmatter 별칭 (별칭 원문, 문서 경로). 앱이 렌더러(`LEAF.aliases`)에 넘길 때 쓴다.
+    pub fn aliases(&self) -> Vec<(String, String)> {
+        self.aliases.clone()
     }
 
     pub fn root(&self) -> &Path {
@@ -259,7 +267,7 @@ fn norm_key(s: &str) -> String {
 
 /// 위키링크 키 규칙 (README 참고): 경로의 모든 접미사(`/` 경계)가 키가 되고,
 /// markdown 은 확장자 뗀 형태도 키가 된다. 얕은 파일이 먼저, 같은 깊이면 경로 순.
-fn build_link_index(files: &[FileNode]) -> HashMap<String, String> {
+fn build_link_index(files: &[FileNode], aliases: &[(String, String)]) -> HashMap<String, String> {
     let mut sorted: Vec<&FileNode> = files.iter().collect();
     sorted.sort_by(|a, b| {
         a.path.matches('/').count().cmp(&b.path.matches('/').count()).then_with(|| a.path.to_lowercase().cmp(&b.path.to_lowercase()))
@@ -275,7 +283,27 @@ fn build_link_index(files: &[FileNode]) -> HashMap<String, String> {
             index.entry(suffix).or_insert_with(|| f.path.clone());
         }
     }
+    // 별칭은 파일 경로/이름 키보다 뒤. 별칭끼리는 aliases 순서(얕은 경로, 경로 사전순)
+    for (alias, path) in aliases {
+        index.entry(norm_key(alias)).or_insert_with(|| path.clone());
+    }
     index
+}
+
+/// markdown 파일의 frontmatter 별칭을 모은다. 깊이가 얕은 문서가 앞, 같으면 경로 순.
+fn collect_aliases(root: &Path, files: &[FileNode]) -> Vec<(String, String)> {
+    let mut docs: Vec<&FileNode> = files.iter().filter(|f| f.kind == FileKind::Markdown).collect();
+    docs.sort_by(|a, b| {
+        a.path.matches('/').count().cmp(&b.path.matches('/').count()).then_with(|| a.path.to_lowercase().cmp(&b.path.to_lowercase()))
+    });
+    let mut out = Vec::new();
+    for f in docs {
+        let Ok(text) = fs::read_to_string(root.join(&f.path)) else { continue };
+        for a in crate::title::extract_aliases(&text) {
+            out.push((a, f.path.clone()));
+        }
+    }
+    out
 }
 
 fn strip_ext(s: &str) -> String {

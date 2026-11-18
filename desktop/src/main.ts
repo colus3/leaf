@@ -15,6 +15,8 @@ interface VaultInfo { root: string; name: string; home: string | null }
 interface SearchHit { path: string; line: number; snippet: string; name_match: boolean; title?: string | null }
 interface Backlink { source: string; line: number; snippet: string }
 interface StatusEntry { path: string; status: string }
+interface ProviderInfo { kind: "github" | "generic"; host: string; owner: string | null; repo: string | null; token_url: string | null; username_hint: string | null; https_url: string }
+interface RemoteInfo { url: string; ssh: boolean; provider: ProviderInfo }
 interface GitStatus { branch: string | null; has_remote: boolean; ahead: number; behind: number; entries: StatusEntry[] }
 
 const $ = <T extends HTMLElement>(id: string) => document.getElementById(id) as T;
@@ -46,6 +48,7 @@ const state = {
   expanded: new Set<string>(),
   git: null as GitStatus | null,
   gitBusy: "",
+  remote: null as RemoteInfo | null,
   titles: new Map<string, string>(),
   treeTitles: localStorage.getItem(TREE_TITLES_KEY) !== "0", // 트리에 파일명 대신 문서 제목을 표시
   externalChange: false, // 편집 중인 파일이 바깥에서 바뀜
@@ -108,7 +111,9 @@ async function openVault(path: string) {
     el.btnHome.disabled = !info.home;
     el.viewer.hidden = true; el.empty.hidden = true;
     renderTree();
-    refreshGit();
+    Object.assign(auto, { paused: false, offline: false, fail: "", failToasted: false, lastSync: 0 });
+    setupAutoTimers();
+    void refreshGit().then(() => { if (autoSettings().pull) void runAuto("pull"); });
     if (info.home) await navigate(info.home, "", { push: false });
     else showEmpty("열 문서가 없습니다. 왼쪽 트리에서 고르세요.");
   } catch (e) {
@@ -329,6 +334,7 @@ async function saveEdit() {
     await show(state.current.path, state.current.hash, true);
     refreshGit();
     toast("저장했습니다");
+    schedulePush();
   } catch (e) { toast(errMsg(e), true); }
 }
 
@@ -539,6 +545,11 @@ async function refreshGit() {
   try {
     state.git = await invoke<GitStatus>("git_status");
   } catch { state.git = null; }
+  await refreshRemote();
+  if (auto.paused && state.git && !state.git.entries.some((e) => e.status === "conflicted")) {
+    auto.paused = false; // 충돌을 모두 해결하면 자동 동기화를 다시 시작한다
+    void runAuto("pull");
+  }
   renderGitLine();
   renderTree();
 }
@@ -548,12 +559,18 @@ function renderGitLine() {
   el.gitLine.hidden = !g;
   if (!g) return;
   let cls = "ok", text = "동기화됨";
+  if (state.remote?.ssh) { el.gitLine.className = "gray"; el.gitText.textContent = "SSH 원격 (동기화 꺼짐)"; return; }
+  const conflicts = g.entries.filter((e) => e.status === "conflicted").length;
   if (state.gitBusy) { cls = "sync"; text = state.gitBusy; }
-  else if (g.entries.some((e) => e.status === "conflicted")) { cls = "err"; text = "충돌"; }
+  else if (auto.running) { cls = "sync"; text = "동기화 중…"; }
+  else if (conflicts || auto.paused) { cls = "err"; text = `충돌 ${conflicts || ""}`.trim(); }
+  else if (auto.offline) { cls = "gray"; text = "오프라인"; }
+  else if (auto.fail) { cls = "warn"; text = auto.fail === "auth" ? "올리지 못함 · 인증 필요" : "올리지 못함 · 원격에 새 변경이 있음"; }
   else if (g.entries.length) { cls = "dirty"; text = `변경 ${g.entries.length}개`; }
   else if (g.behind) { cls = "sync"; text = `↓ ${g.behind}`; }
   else if (g.ahead) { cls = "sync"; text = `↑ ${g.ahead}`; }
   else if (!g.has_remote) text = "원격 없음";
+  else if (auto.lastSync) text = `최신 · ${agoText()}`;
   el.gitLine.className = cls;
   el.gitText.textContent = text + (g.entries.length && (g.ahead || g.behind) ? ` · ↑${g.ahead} ↓${g.behind}` : "");
 }
@@ -567,7 +584,17 @@ function defaultCommitMessage(entries: StatusEntry[]): string {
   return entries.length === 1 ? `${v} ${baseName(entries[0].path)}` : `${v} ${entries.length} files`;
 }
 
-function gitUser(): string { return localStorage.getItem(USERNAME_KEY) ?? "git"; }
+const GITHUB_TOKEN_URL = "https://github.com/settings/personal-access-tokens/new";
+
+const userKey = (host: string) => `${USERNAME_KEY}.${host}`;
+function gitUser(host: string): string { return localStorage.getItem(userKey(host)) ?? localStorage.getItem(USERNAME_KEY) ?? ""; }
+const hostOfRemote = () => state.remote?.provider.host ?? "";
+const isGithub = (p: ProviderInfo | null | undefined) => p?.kind === "github";
+
+async function refreshRemote() {
+  try { state.remote = await invoke<RemoteInfo | null>("git_remote"); } catch { state.remote = null; }
+  renderSshBanner();
+}
 
 function dialog(build: (box: HTMLElement, close: () => void) => void) {
   const overlay = document.createElement("div");
@@ -580,8 +607,167 @@ function dialog(build: (box: HTMLElement, close: () => void) => void) {
   build(box, () => overlay.remove());
 }
 
+// ---- SSH 원격: 읽기·편집은 되지만 동기화는 https로 바꿔야 한다 (ui-guide 4)
+
+let sshDismissed = false;
+
+function renderSshBanner() {
+  const b = $("ssh-banner");
+  const r = state.remote;
+  b.hidden = !(r?.ssh && !sshDismissed);
+  if (b.hidden || !r) return;
+  const convertible = r.provider.https_url.toLowerCase().startsWith("http");
+  $("ssh-text").textContent = convertible
+    ? `이 폴더는 SSH 주소(${r.url})로 연결되어 있습니다. 읽기와 편집은 그대로 쓸 수 있지만, Leaf에서 동기화하려면 https 주소로 바꿔야 합니다.`
+    : "이 SSH 주소는 https 주소로 바꿀 수 없습니다. 터미널에서 원격 주소를 직접 바꿔 주세요.";
+  $("ssh-convert").hidden = !convertible;
+}
+
+async function convertToHttps() {
+  const r = state.remote;
+  if (!r) return;
+  const ok = await ask(
+    `원격 주소가 ${r.url}에서 ${r.provider.https_url}로 바뀝니다. 이 폴더의 .git/config가 수정되므로 터미널의 git도 앞으로 https로 동작하고, 터미널에서는 토큰(또는 자격 증명 도우미)으로 인증해야 합니다.`,
+    { title: "https 주소로 전환할까요?", okLabel: "전환", cancelLabel: "취소" },
+  );
+  if (!ok) return;
+  try {
+    await invoke("git_convert_to_https");
+    await refreshRemote();
+    toast("https 주소로 전환했습니다.");
+    // 저장된 토큰이 없으면 바로 인증 입력을 연다.
+    if (!(await invoke<boolean>("git_has_token", { host: hostOfRemote() }))) openGitDialog();
+  } catch (e) { toast(errMsg(e), true); }
+}
+
+// ---- 인증 입력 조각 (clone 대화상자와 동기화 대화상자가 공유)
+
+function githubGuideHTML(): string {
+  return `<div class="card">
+    <strong>GitHub 인증</strong>
+    <div>GitHub 비밀번호는 쓸 수 없고, 개인 액세스 토큰(PAT)이 필요합니다.</div>
+    <div><button type="button" class="open-token">토큰 만들기 ↗</button></div>
+    <div class="muted" style="padding:0">토큰을 만들 때 이렇게 설정하세요<br>
+      · Repository access: 이 저장소 하나만 선택 (Only select repositories)<br>
+      · Permissions: Contents → Read and write<br>
+      · Expiration: 만료일 설정 (예: 90일)</div>
+  </div>`;
+}
+
+/** 인증 실패 안내 (ui-guide 5). 호스트가 GitHub일 때만 링크와 확인 목록을 붙인다. */
+function authFailureHTML(github: boolean): string {
+  return `<strong>인증에 실패했습니다</strong>
+    <div>사용자 이름과 토큰을 확인하세요. 토큰이 만료되었거나, 이 저장소에 대한 권한이 없을 수 있습니다.</div>` + (github ? `
+    <div><button type="button" class="open-token">토큰 만들기 ↗</button></div>
+    <div class="muted" style="padding:0">· 토큰이 만료되지 않았나요?<br>· 토큰에 이 저장소가 포함되어 있나요?<br>· Contents 권한이 Read and write인가요? (push에 필요)</div>` : "");
+}
+
+function wireTokenLinks(root: HTMLElement) {
+  root.querySelectorAll(".open-token").forEach((b) => b.addEventListener("click", () => void openUrl(GITHUB_TOKEN_URL)));
+}
+
+// ---- 자동 동기화 (볼트별 설정). 자동 동작은 상태 줄만 바꾸고, 첫 실패에만 토스트한다 (ui-guide).
+
+interface AutoSync { pull: boolean; push: boolean; pushDelay: number; periodic: boolean; interval: number }
+const AUTO_DEFAULT: AutoSync = { pull: true, push: false, pushDelay: 30, periodic: true, interval: 5 };
+const autoKey = () => `leaf.autosync.${state.vault?.root ?? ""}`;
+
+function autoSettings(): AutoSync {
+  try { return { ...AUTO_DEFAULT, ...JSON.parse(localStorage.getItem(autoKey()) ?? "{}") }; } catch { return { ...AUTO_DEFAULT }; }
+}
+function saveAutoSettings(a: AutoSync) {
+  try { localStorage.setItem(autoKey(), JSON.stringify(a)); } catch { /* 저장 실패는 무시 */ }
+  setupAutoTimers();
+}
+
+const auto = {
+  paused: false,           // 충돌로 자동 동작 정지
+  offline: false,
+  fail: "" as "" | "auth" | "rejected",  // 사용자가 해결하기 전까지 자동 재시도하지 않는다
+  failToasted: false,
+  running: false,
+  lastSync: 0,
+  lastFocusRun: 0,
+  pushTimer: 0,
+  periodTimer: 0,
+};
+
+function authorArgs() {
+  const [authorName = "", authorEmail = ""] = (localStorage.getItem(AUTHOR_KEY) ?? "\n").split("\n");
+  return { authorName, authorEmail };
+}
+
+async function runAuto(kind: "pull" | "sync") {
+  if (!state.vault || !state.remote || state.remote.ssh || auto.paused || auto.running || state.gitBusy || auto.fail) return;
+  const host = hostOfRemote();
+  const username = gitUser(host) || state.remote.provider.owner || "git";
+  auto.running = true; renderGitLine();
+  try {
+    if (kind === "pull") await invoke("git_pull", { username });
+    else await invoke("git_sync", { username, ...authorArgs() });
+    auto.lastSync = Date.now(); auto.offline = false;
+  } catch (e) {
+    handleAutoError(e);
+  } finally {
+    auto.running = false;
+    try { state.tree = await invoke<FileNode[]>("refresh_vault"); await loadTitles(); } catch { /* 무시 */ }
+    await refreshGit();
+  }
+}
+
+function handleAutoError(e: unknown) {
+  const kind = e && typeof e === "object" ? (e as { kind?: string }).kind : "";
+  if (kind === "network") { auto.offline = true; return; }
+  if (kind === "conflict" && (e as { files?: string[] }).files?.length) {
+    auto.paused = true;
+    toast("충돌이 발생해 자동 동기화를 멈췄습니다. 왼쪽 아래 상태 줄에서 확인하세요.", true);
+    return;
+  }
+  if (kind === "auth" || kind === "rejected" || kind === "conflict") {
+    auto.fail = kind === "auth" ? "auth" : "rejected";
+    if (!auto.failToasted) { auto.failToasted = true; toast("자동 동기화에 실패했습니다. 상태를 확인하세요.", true); }
+  }
+  // local_changes 등은 조용히 둔다 (상태 줄에 받을 변경이 보인다)
+}
+
+function setupAutoTimers() {
+  clearInterval(auto.periodTimer);
+  const a = autoSettings();
+  if (state.vault && a.periodic) auto.periodTimer = window.setInterval(() => void runAuto("pull"), a.interval * 60_000);
+}
+
+function schedulePush() {
+  const a = autoSettings();
+  clearTimeout(auto.pushTimer);
+  if (!a.push) return;
+  auto.pushTimer = window.setTimeout(() => {
+    if (state.editing && state.dirty) return; // 편집 중에는 세지 않는다. 다음 저장 뒤부터 다시 센다.
+    void runAuto("sync");
+  }, a.pushDelay * 1000);
+}
+
+/** 사용자가 직접 한 동기화가 성공하면 자동 동작의 실패 상태를 푼다. */
+function autoReset() {
+  auto.fail = ""; auto.offline = false; auto.failToasted = false; auto.lastSync = Date.now();
+}
+
+function agoText(): string {
+  const min = Math.floor((Date.now() - auto.lastSync) / 60_000);
+  return min < 1 ? "방금" : `${min}분 전`;
+}
+
+window.addEventListener("focus", () => {
+  if (Date.now() - auto.lastFocusRun < 30_000 || !state.vault || !autoSettings().pull) return;
+  auto.lastFocusRun = Date.now();
+  void runAuto("pull");
+});
+setInterval(() => { if (auto.lastSync) renderGitLine(); }, 30_000);
+
 function openGitDialog() {
   if (!state.git) return;
+  if (state.remote?.ssh) { sshDismissed = false; renderSshBanner(); void convertToHttps(); return; }
+  const host = hostOfRemote();
+  const github = isGithub(state.remote?.provider);
   dialog((box, close) => {
     const g = state.git!;
     box.innerHTML = `
@@ -590,9 +776,19 @@ function openGitDialog() {
       <label>커밋 메시지<input id="g-msg"></label>
       <label>커밋 작성자 이름<input id="g-author" placeholder="비우면 Leaf"></label>
       <label>커밋 작성자 이메일<input id="g-email" placeholder="비우면 leaf@localhost"></label>
-      <label>사용자명 (HTTPS)<input id="g-user"></label>
-      <label>개인 액세스 토큰 (PAT, OS 키체인에 저장)<input id="g-token" type="password" placeholder="비워 두면 저장된 토큰 사용"></label>
+      <label>사용자 이름 (HTTPS)<input id="g-user"></label>
+      <label>개인 액세스 토큰 (PAT)<input id="g-token" type="password" placeholder="비워 두면 저장된 토큰 사용"></label>
+      <div class="muted" style="padding:0">토큰은 이 기기의 보안 저장소(Keychain 등)에만 저장되고, 문서나 git 설정에 기록되지 않습니다.</div>
+      <details class="auto-settings"><summary>자동 동기화</summary>
+        <label class="check"><input type="checkbox" id="a-pull"> 열 때와 돌아올 때 자동으로 받기</label>
+        <label class="check"><input type="checkbox" id="a-push"> 저장 후 자동으로 올리기
+          <select id="a-delay"><option value="10">10초</option><option value="30">30초</option><option value="60">1분</option><option value="300">5분</option></select></label>
+        <label class="check"><input type="checkbox" id="a-periodic"> 주기적으로 받기
+          <select id="a-interval"><option value="5">5분</option><option value="15">15분</option><option value="30">30분</option></select></label>
+        <div class="muted" style="padding:0">커밋 메시지는 자동으로 Update … 형식으로 만들어집니다.</div>
+      </details>
       <div class="err" id="g-err"></div>
+      <div class="auth-fail" id="g-auth" hidden></div>
       <div class="buttons" id="g-extra" hidden></div>
       <div class="buttons">
         <button id="g-pull">가져오기(pull)</button>
@@ -617,23 +813,25 @@ function openGitDialog() {
     commitBtn.disabled = !g.entries.length;
     msg.addEventListener("input", () => (commitBtn.disabled = !msg.value.trim() || !g.entries.length));
     const user = box.querySelector<HTMLInputElement>("#g-user")!;
-    user.value = gitUser();
+    user.value = gitUser(host) || state.remote?.provider.owner || "";
     const token = box.querySelector<HTMLInputElement>("#g-token")!;
     const author = box.querySelector<HTMLInputElement>("#g-author")!;
     const email = box.querySelector<HTMLInputElement>("#g-email")!;
     [author.value, email.value] = (localStorage.getItem(AUTHOR_KEY) ?? "\n").split("\n");
     const err = box.querySelector<HTMLElement>("#g-err")!;
+    const authBox = box.querySelector<HTMLElement>("#g-auth")!;
     const buttons = box.querySelectorAll<HTMLButtonElement>(".buttons:not(#g-extra) button");
     const extra = box.querySelector<HTMLElement>("#g-extra")!;
 
     const run = async (busy: string, fn: () => Promise<string | void>) => {
-      err.textContent = ""; extra.hidden = true; extra.textContent = "";
+      err.textContent = ""; extra.hidden = true; extra.textContent = ""; authBox.hidden = true;
       buttons.forEach((b) => (b.disabled = true));
       state.gitBusy = busy; renderGitLine();
       try {
-        localStorage.setItem(USERNAME_KEY, user.value || "git");
-        if (token.value) { await invoke("git_save_token", { token: token.value }); token.value = ""; }
+        localStorage.setItem(userKey(host), user.value || "git");
+        if (token.value) { await invoke("git_save_token", { host, token: token.value }); token.value = ""; }
         const done = await fn();
+        autoReset();
         if (done) toast(done);
         state.tree = await invoke<FileNode[]>("refresh_vault");
         state.gitBusy = "";
@@ -643,16 +841,25 @@ function openGitDialog() {
         if (state.current && !state.editing) await show(state.current.path, state.current.hash, true);
       } catch (e) {
         state.gitBusy = ""; renderGitLine();
-        err.textContent = describeGitError(e);
         buttons.forEach((b) => (b.disabled = false));
         const kind = e && typeof e === "object" ? (e as { kind?: string }).kind : "";
-        // 인증 오류는 토큰 다시 입력, 네트워크 오류는 다시 시도 (ui-guide)
-        const action = kind === "auth" ? ["토큰 다시 입력", () => { token.focus(); }] : kind === "network" ? ["다시 시도", () => void run(busy, fn)] : null;
-        if (action) {
+        if (kind === "auth") {
+          // 인증 실패 안내 + [토큰 다시 입력]
+          authBox.innerHTML = authFailureHTML(github);
+          authBox.hidden = false;
+          wireTokenLinks(authBox);
           const b = document.createElement("button");
-          b.textContent = action[0] as string;
-          b.addEventListener("click", action[1] as () => void);
+          b.textContent = "토큰 다시 입력"; b.className = "primary";
+          b.addEventListener("click", () => token.focus());
           extra.append(b); extra.hidden = false;
+        } else {
+          err.textContent = describeGitError(e);
+          if (kind === "network") {
+            const b = document.createElement("button");
+            b.textContent = "다시 시도";
+            b.addEventListener("click", () => void run(busy, fn));
+            extra.append(b); extra.hidden = false;
+          }
         }
       }
     };
@@ -671,6 +878,25 @@ function openGitDialog() {
       return "보냈습니다";
     }));
     box.querySelector("#g-close")!.addEventListener("click", close);
+
+    // 자동 동기화 설정 (볼트별, 바꾸면 바로 저장)
+    const cfg = autoSettings();
+    const aPull = box.querySelector<HTMLInputElement>("#a-pull")!;
+    const aPush = box.querySelector<HTMLInputElement>("#a-push")!;
+    const aDelay = box.querySelector<HTMLSelectElement>("#a-delay")!;
+    const aPer = box.querySelector<HTMLInputElement>("#a-periodic")!;
+    const aInt = box.querySelector<HTMLSelectElement>("#a-interval")!;
+    aPull.checked = cfg.pull; aPush.checked = cfg.push; aDelay.value = String(cfg.pushDelay);
+    aPer.checked = cfg.periodic; aInt.value = String(cfg.interval);
+    const store = () => saveAutoSettings({ pull: aPull.checked, push: aPush.checked, pushDelay: Number(aDelay.value), periodic: aPer.checked, interval: Number(aInt.value) });
+    [aPull, aDelay, aPer, aInt].forEach((c) => c.addEventListener("change", store));
+    aPush.addEventListener("change", async () => {
+      if (aPush.checked && !(await ask("수정한 내용이 곧바로 원격 저장소에 올라갑니다. 문서를 쓰는 사람이 여럿이면 충돌이 생길 수 있습니다.", { title: "저장 후 자동으로 올릴까요?", okLabel: "켜기", cancelLabel: "취소" }))) {
+        aPush.checked = false;
+        return;
+      }
+      store();
+    });
   });
 }
 
@@ -680,37 +906,103 @@ function describeGitError(e: unknown): string {
   const list = files.length ? `\n${files.join("\n")}` : "";
   const m = errMsg(e);
   switch (obj.kind) {
-    case "auth": return "인증에 실패했습니다. 토큰을 확인하세요.";
+    case "auth": return "인증에 실패했습니다. 사용자 이름과 토큰을 확인하세요.";
     case "network": return "원격에 연결하지 못했습니다.";
     case "conflict":
       return files.length
         ? `충돌 ${files.length}개: 직접 해결해야 합니다.${list}`
         : "원격에 먼저 올라온 변경이 있습니다. 가져오기(pull)를 먼저 하세요.";
+    case "rejected": return "원격에 먼저 올라온 변경이 있습니다. 가져오기(pull)를 먼저 하세요.";
     case "local_changes": return `저장하지 않은 변경과 겹칩니다. 먼저 커밋하세요.${list}`;
     case "nothing_to_commit": return "커밋할 변경이 없습니다.";
     default: return m;
   }
 }
 
+/** 붙여 넣은 주소가 SSH 형식인가 (안내 문구 선택용) */
+const looksSsh = (u: string) => /^(ssh:|git\+ssh:|ssh\+git:|git:)/i.test(u) || /^[\w.-]+@[\w.-]+:/.test(u);
+
 function openCloneDialog() {
   dialog((box, close) => {
     box.innerHTML = `
       <h3>저장소 가져오기 (clone)</h3>
-      <label>저장소 URL (https)<input id="c-url" placeholder="https://github.com/user/wiki.git"></label>
-      <label>사용자명<input id="c-user"></label>
-      <label>개인 액세스 토큰 (비공개 저장소만)<input id="c-token" type="password"></label>
+      <label>저장소 주소<input id="c-url" placeholder="https://github.com/사용자/저장소.git"></label>
+      <div class="muted" id="c-note" style="padding:0" hidden></div>
+      <div class="err" id="c-urlerr" hidden></div>
+      <div id="c-auth" hidden></div>
       <div class="err" id="c-err"></div>
-      <div class="buttons"><button id="c-cancel">취소</button><button id="c-go" class="primary">저장할 폴더 선택 후 가져오기</button></div>`;
+      <div class="buttons"><button id="c-cancel">취소</button><button id="c-go" class="primary" disabled>저장할 폴더 선택 후 가져오기</button></div>`;
     const url = box.querySelector<HTMLInputElement>("#c-url")!;
-    const user = box.querySelector<HTMLInputElement>("#c-user")!;
-    user.value = gitUser();
-    const token = box.querySelector<HTMLInputElement>("#c-token")!;
+    const note = box.querySelector<HTMLElement>("#c-note")!;
+    const urlErr = box.querySelector<HTMLElement>("#c-urlerr")!;
+    const authBox = box.querySelector<HTMLElement>("#c-auth")!;
     const err = box.querySelector<HTMLElement>("#c-err")!;
     const go = box.querySelector<HTMLButtonElement>("#c-go")!;
+    let info: ProviderInfo | null = null;
+    let hasSaved = false;
+    let user: HTMLInputElement | null = null;
+    let token: HTMLInputElement | null = null;
+
+    const updateGo = () => {
+      if (!info || !info.host) { go.disabled = true; return; }
+      // GitHub는 사용자 이름과 토큰이 필요하다 (저장된 토큰이 있으면 토큰 입력은 생략 가능). 그 밖의 호스트는 비워도 된다.
+      go.disabled = isGithub(info) ? !(user?.value.trim() && (token?.value || hasSaved)) : false;
+    };
+
+    // 정규화: 입력이 멈추거나 포커스를 잃으면 core로 주소를 분석한다.
+    const analyze = async () => {
+      const raw = url.value.trim();
+      note.hidden = true; urlErr.hidden = true; authBox.hidden = true; info = null; user = token = null;
+      if (!raw) { updateGo(); return; }
+      const p = await invoke<ProviderInfo>("git_provider", { url: raw });
+      if (url.value.trim() !== raw) return; // 그 사이 입력이 바뀜
+      if (!p.host) {
+        urlErr.textContent = "저장소 주소를 알아볼 수 없습니다. 예: https://github.com/사용자/저장소.git";
+        urlErr.hidden = false; updateGo(); return;
+      }
+      info = p;
+      if (p.https_url !== raw) {
+        if (looksSsh(raw)) { note.textContent = "SSH 주소를 https 주소로 바꿨습니다. 토큰으로 인증합니다."; note.hidden = false; }
+        else if (isGithub(p) && !/\.git$/i.test(raw.replace(/\/+$/, ""))) { note.textContent = "브라우저 주소를 저장소 주소로 바꿨습니다."; note.hidden = false; }
+        url.value = p.https_url;
+      }
+      await renderAuth(false);
+    };
+
+    const renderAuth = async (forceOpen: boolean, authFailed = false) => {
+      if (!info) return;
+      hasSaved = await invoke<boolean>("git_has_token", { host: info.host });
+      const github = isGithub(info);
+      const savedUser = gitUser(info.host);
+      const collapsed = github && hasSaved && !forceOpen;
+      authBox.innerHTML = (authFailed ? `<div class="auth-fail">${authFailureHTML(github)}</div>` : "") + (github
+        ? (collapsed
+          ? `<div class="card">저장된 토큰을 사용합니다. <button type="button" id="c-change">바꾸기</button></div>`
+          : githubGuideHTML())
+        : `<div class="muted" style="padding:0">${info.host} 계정의 사용자 이름과 액세스 토큰을 입력하세요.</div>`) + `
+        <div id="c-fields" ${collapsed ? "hidden" : ""} style="display:${collapsed ? "none" : "flex"};flex-direction:column;gap:8px">
+          <label>사용자 이름<input id="c-user" placeholder="${github ? "GitHub 사용자 이름" : ""}"></label>
+          ${github ? '<div class="muted" style="padding:0">토큰을 쓸 때 GitHub가 요구합니다. 다른 사람의 저장소라면 본인 GitHub 사용자 이름을 넣으세요.</div>' : ""}
+          <label>${github ? "토큰" : "토큰 또는 비밀번호"}<input id="c-token" type="password"></label>
+          <div class="muted" style="padding:0">토큰은 이 기기의 보안 저장소에만 저장되고, 문서나 git 설정에 기록되지 않습니다.</div>
+        </div>`;
+      authBox.hidden = false;
+      wireTokenLinks(authBox);
+      user = authBox.querySelector<HTMLInputElement>("#c-user")!;
+      token = authBox.querySelector<HTMLInputElement>("#c-token")!;
+      user.value = savedUser || (github ? info.owner ?? "" : info.username_hint ?? "");
+      user.addEventListener("input", updateGo); token.addEventListener("input", updateGo);
+      authBox.querySelector("#c-change")?.addEventListener("click", () => void renderAuth(true));
+      updateGo();
+    };
+
+    let timer = 0;
+    url.addEventListener("input", () => { clearTimeout(timer); timer = window.setTimeout(() => void analyze(), 400); go.disabled = true; });
+    url.addEventListener("blur", () => { clearTimeout(timer); void analyze(); });
     box.querySelector("#c-cancel")!.addEventListener("click", close);
     go.addEventListener("click", async () => {
+      if (!info) return;
       const repo = url.value.trim();
-      if (!repo) { err.textContent = "URL을 입력하세요."; return; }
       const parent = await pickFolder({ directory: true, multiple: false, title: "저장할 위치(상위 폴더)" });
       if (typeof parent !== "string") return;
       const name = repo.replace(/\/+$/, "").replace(/\.git$/, "").split("/").pop() || "wiki";
@@ -718,13 +1010,19 @@ function openCloneDialog() {
       const dest = `${parent}${sep}${name}`;
       go.disabled = true; err.textContent = "가져오는 중…";
       try {
-        localStorage.setItem(USERNAME_KEY, user.value || "git");
-        if (token.value) await invoke("git_save_token", { token: token.value });
-        await invoke("git_clone", { url: repo, dest, username: user.value || "git" });
+        if (user?.value) localStorage.setItem(userKey(info.host), user.value);
+        if (token?.value) await invoke("git_save_token", { host: info.host, token: token.value });
+        await invoke("git_clone", { url: repo, dest, username: user?.value || "git" });
         close();
         await openVault(dest);
-      } catch (e) { err.textContent = describeGitError(e); go.disabled = false; }
+      } catch (e) {
+        const kind = e && typeof e === "object" ? (e as { kind?: string }).kind : "";
+        if (kind === "auth") { err.textContent = ""; await renderAuth(true, true); }
+        else err.textContent = describeGitError(e);
+        updateGo();
+      }
     });
+    url.focus();
   });
 }
 
@@ -741,6 +1039,8 @@ el.btnEdit.addEventListener("click", () => void startEdit());
 el.btnSave.addEventListener("click", () => void saveEdit());
 el.btnCancel.addEventListener("click", () => void cancelEdit());
 el.gitLine.addEventListener("click", openGitDialog);
+$("ssh-convert").addEventListener("click", () => void convertToHttps());
+$("ssh-later").addEventListener("click", () => { sshDismissed = true; renderSshBanner(); });
 el.btnTitles.addEventListener("click", () => {
   state.treeTitles = !state.treeTitles;
   localStorage.setItem(TREE_TITLES_KEY, state.treeTitles ? "1" : "0");

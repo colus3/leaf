@@ -98,12 +98,34 @@ struct ContentView: View {
             }
         }
         .tint(LeafColor.accent)
-        .sheet(isPresented: $isCloneShown) { CloneView() }
-        .sheet(isPresented: $isSearchSheetShown) { SearchView() }
-        .sheet(isPresented: $workspace.isSyncPresented) { SyncView() }
+        .overlay(alignment: .bottom) {
+            if let toast = workspace.sync.toast {
+                HStack(spacing: LeafSpace.md) {
+                    Text(toast.message).font(.callout).foregroundStyle(LeafColor.fg)
+                    Button("보기") {
+                        workspace.sync.toast = nil
+                        workspace.isSyncPresented = true
+                    }
+                }
+                .padding(.horizontal, LeafSpace.lg)
+                .padding(.vertical, LeafSpace.md)
+                .background(.regularMaterial, in: Capsule())
+                .padding(.bottom, 90)
+                .transition(.move(edge: .bottom).combined(with: .opacity))
+                .task(id: toast.id) {
+                    try? await Task.sleep(for: .seconds(6))
+                    if workspace.sync.toast?.id == toast.id { workspace.sync.toast = nil }
+                }
+            }
+        }
+        .animation(.default, value: workspace.sync.toast)
+        .sheet(isPresented: $isCloneShown) { CloneView().tint(LeafColor.accent) }
+        .sheet(isPresented: $isSearchSheetShown) { SearchView().tint(LeafColor.accent) }
+        .sheet(isPresented: $workspace.isSyncPresented) { SyncView().tint(LeafColor.accent) }
         // 넓은 화면(iPad, Mac)에서는 오른쪽 패널, 좁은 화면(iPhone)에서는 시트로 보인다.
         .inspector(isPresented: $workspace.isBacklinksPresented) {
             BacklinksView()
+                .tint(LeafColor.accent)
                 .inspectorColumnWidth(min: 260, ideal: 320, max: 440)
         }
         .onAppear { if workspace.selection != nil { compactColumn = .detail } }
@@ -122,7 +144,13 @@ struct ContentView: View {
         }
         // 앱으로 돌아올 때 외부에서 바뀐 파일(다른 앱, Files 등)을 다시 읽는다.
         .onChange(of: scenePhase) { _, phase in
-            if phase == .active, workspace.rootURL != nil, !workspace.isEditing { workspace.rescan() }
+            guard workspace.rootURL != nil else { return }
+            if phase == .active {
+                if !workspace.isEditing { workspace.rescan() }
+                workspace.sync.autoPull(reason: .activation)
+            } else if phase == .background {
+                workspace.sync.syncBeforeBackground()
+            }
         }
         .fileImporter(isPresented: $workspace.isImporterPresented, allowedContentTypes: [.folder]) { result in
             if case .success(let url) = result {

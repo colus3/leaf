@@ -26,6 +26,8 @@ LLM이 작성한 문서(llm-wiki 등)를 읽고 간단히 고치는 Obsidian 비
   Rust core를 데스크톱과 CLI가 공유할 수 있으며, CLI를 단일 바이너리로 배포할 수 있다.
 - git: Rust는 `git2`(libgit2), iOS는 SPM `github.com/ibrahimcetin/libgit2` 1.9.2 + 자체 래퍼.
   `SwiftGitX`는 push/fetch에 인증 콜백이 없어 쓰지 않는다. Android는 JGit. 인증은 HTTPS + PAT(Keychain 등 OS 보안 저장소).
+- git 호스팅(2026-11-18): GitHub 먼저 제대로 지원하고, GitLab·Bitbucket은 나중에 추가한다(호스트별 안내 구조는 확장 가능하게).
+  시스템 git이 없어도 동작해야 한다 — desktop/CLI는 libgit2·OpenSSL 정적 포함, iOS는 libgit2 SPM, Android는 JGit. 전역 `~/.gitconfig`는 읽지 않는다.
 - 나중에 선택: Rust core를 UniFFI로 iOS/Android에 노출해 git·검색 로직을 공유할 수 있다.
 
 ## 저장소 구조

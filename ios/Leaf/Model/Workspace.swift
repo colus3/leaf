@@ -38,6 +38,8 @@ final class Workspace {
     private var untouchedNewDocument: (url: URL, content: String)?
     private var linkIndex: [String: URL] = [:]
     private(set) var texts: [URL: String] = [:]
+    /// frontmatter aliases 원문 (렌더러에 넘김)
+    private(set) var aliasNames: [String] = []
     private var backStack: [URL] = []
     private var forwardStack: [URL] = []
     private var scopedURL: URL?
@@ -106,6 +108,7 @@ final class Workspace {
             files = snapshot.files
             linkIndex = snapshot.linkIndex
             texts = snapshot.texts
+            aliasNames = snapshot.aliasNames
             backlinks = snapshot.backlinks
             watcher.update(directories: [root] + Self.directories(in: snapshot.tree), file: selection)
             // pull 등으로 열려 있던 문서가 사라졌으면 홈으로 돌아간다.
@@ -254,6 +257,7 @@ final class Workspace {
         try Data(text.utf8).write(to: url, options: .atomic)
         // 본문 검색·백링크 인덱스와 git 상태도 함께 갱신한다 (rescan이 reloadToken을 올린다).
         rescan()
+        sync.scheduleAutoPush()
     }
 
     /// 렌더러 안에서 클릭된 leaf:// 링크를 처리한다.

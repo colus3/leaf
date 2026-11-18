@@ -26,6 +26,8 @@ pub enum ErrorKind {
     Network,
     /// 병합 충돌 (`files` 에 충돌 파일, 작업 트리는 pull 전 상태 그대로)
     Conflict,
+    /// push 가 거절됨 (원격이 앞서 있음). 보통 pull 후 다시 시도하면 해결되고, `sync` 는 한 번 재시도한 뒤에도 실패하면 이 에러를 낸다.
+    Rejected,
     /// 커밋되지 않은 로컬 변경이 pull 이 건드릴 파일과 겹침 (먼저 commit 하거나 변경을 버릴 것)
     LocalChanges,
     /// 커밋할 변경 없음

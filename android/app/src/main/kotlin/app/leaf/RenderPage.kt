@@ -5,11 +5,12 @@ import org.json.JSONObject
 /** markdown/코드 문서를 감싸는 HTML 껍데기. iOS의 RenderPage.swift와 같은 구조. */
 object RenderPage {
     @Volatile var pages: List<String> = emptyList()
+    @Volatile var aliases: List<String> = emptyList()
     const val BASE = "https://appassets.androidplatform.net"
 
     fun html(source: String, mode: String, language: String?, title: String): String {
         val json = JSONObject().put("mode", mode).put("source", source).put("language", language ?: JSONObject.NULL)
-            .put("pages", org.json.JSONArray(pages)).put("wikilinkBase", "$BASE/wikilink/").put("appBase", "$BASE/app/") // design 확장: leaf:// 대신 https 접두어
+            .put("pages", org.json.JSONArray(pages)).put("aliases", org.json.JSONArray(aliases)).put("wikilinkBase", "$BASE/wikilink/").put("appBase", "$BASE/app/") // design 확장: leaf:// 대신 https 접두어
             .toString().replace("</", "<\\/") // 문서 안의 </script> 방지
         val app = "$BASE/app"
         return """

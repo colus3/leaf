@@ -10,6 +10,8 @@ struct VaultSnapshot: Sendable {
     var texts: [URL: String] = [:]
     /// 대상 문서 → 그 문서를 링크한 문서들
     var backlinks: [URL: [Backlink]] = [:]
+    /// frontmatter aliases 원문 (렌더러 window.LEAF.aliases용, 중복 제거·정렬)
+    var aliasNames: [String] = []
 }
 
 /// 다른 문서가 이 문서를 가리키는 링크 하나
@@ -52,6 +54,7 @@ enum VaultScanner {
             }
         }
         loadTexts(into: &snapshot)
+        addAliases(into: &snapshot)
         snapshot.backlinks = buildBacklinks(snapshot, rootPath: rootPath)
         return snapshot
     }
@@ -71,6 +74,64 @@ enum VaultScanner {
                 continue
             }
         }
+    }
+
+    // MARK: - frontmatter aliases
+
+    /// 문서 맨 앞 `---` 블록에서 `aliases`/`alias` 값을 읽는다. 형태: `[a, b]`, `a, b`, `a`, 또는 다음 줄들의 `- a`.
+    static func aliases(in text: String) -> [String] {
+        let lines = text.replacingOccurrences(of: "\r\n", with: "\n").components(separatedBy: "\n")
+        guard lines.first?.trimmingCharacters(in: .whitespaces) == "---" else { return [] }
+        var result: [String] = []
+        var collecting = false
+        for line in lines.dropFirst() {
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            if trimmed == "---" || trimmed == "..." { break }
+            if collecting {
+                if trimmed.hasPrefix("- ") || trimmed == "-" {
+                    result.append(unquote(String(trimmed.dropFirst(1))))
+                    continue
+                }
+                if trimmed.isEmpty { continue }
+                collecting = false
+            }
+            guard let colon = line.firstIndex(of: ":"), !line.hasPrefix(" "), !line.hasPrefix("\t") else { continue }
+            let key = line[..<colon].trimmingCharacters(in: .whitespaces).lowercased()
+            guard key == "aliases" || key == "alias" else { continue }
+            var value = line[line.index(after: colon)...].trimmingCharacters(in: .whitespaces)
+            if value.isEmpty { collecting = true; continue }
+            if value.hasPrefix("["), value.hasSuffix("]") { value = String(value.dropFirst().dropLast()) }
+            result += value.split(separator: ",").map { unquote(String($0)) }
+        }
+        return result.filter { !$0.isEmpty }
+    }
+
+    private static func unquote(_ raw: String) -> String {
+        var s = raw.trimmingCharacters(in: .whitespaces)
+        if s.count >= 2, let f = s.first, let l = s.last, (f == "\"" && l == "\"") || (f == "'" && l == "'") {
+            s = String(s.dropFirst().dropLast())
+        }
+        return s.trimmingCharacters(in: .whitespaces)
+    }
+
+    /// 별칭을 위키링크 키로 추가한다. 파일 경로·이름 키가 먼저고, 별칭끼리는 얕은 경로 → 경로 사전순.
+    private static func addAliases(into snapshot: inout VaultSnapshot) {
+        let docs = snapshot.texts.keys
+            .filter { DocumentKind(url: $0) == .markdown }
+            .sorted {
+                let (l, r) = ($0.pathComponents.count, $1.pathComponents.count)
+                if l != r { return l < r }
+                return $0.path.lowercased() < $1.path.lowercased()
+            }
+        var names = Set<String>()
+        for url in docs {
+            for alias in aliases(in: snapshot.texts[url] ?? "") {
+                names.insert(alias)
+                let key = alias.precomposedStringWithCanonicalMapping.lowercased()
+                if snapshot.linkIndex[key] == nil { snapshot.linkIndex[key] = url }
+            }
+        }
+        snapshot.aliasNames = names.sorted()
     }
 
     /// 위키링크 해석 규칙(Workspace.resolveWikilink, core와 동일): 소문자 + 공백 제거 후 `이름` 또는 `이름.md`

@@ -21,7 +21,7 @@ final class ScreenTests: XCTestCase {
         app.launch()
         // 이전 실행의 인스펙터 상태가 복원될 수 있으니 닫는다.
         let done = app.buttons["완료"]
-        if done.waitForExistence(timeout: 3) { done.tap() }
+        if !extra.contains("-LeafShowSync"), done.waitForExistence(timeout: 3) { done.tap() }
     }
 
     private func shot(_ name: String) {
@@ -102,6 +102,32 @@ final class ScreenTests: XCTestCase {
         sleep(1)
         shot("phone-edit-keyboard")
         print("NAVBAR", app.navigationBars.firstMatch.debugDescription)
+    }
+
+    /// 복제 화면: SSH 주소를 붙여 넣으면 https로 바뀌고 GitHub 안내가 나온다.
+    func testCloneFormNormalizesSSH() throws {
+        let dir = ProcessInfo.processInfo.environment["LEAF_SHOT_DIR"]
+        app.launchArguments = ["-LeafReset", "YES"]
+        app.launch()
+        app.buttons["저장소 복제"].firstMatch.tap()
+        let field = app.textFields["https://github.com/사용자/저장소.git"]
+        XCTAssertTrue(field.waitForExistence(timeout: 5))
+        field.tap()
+        field.typeText("git@github.com:colus3/leaf-test-vault.git")
+        sleep(2)
+        XCTAssertEqual(field.value as? String, "https://github.com/colus3/leaf-test-vault.git")
+        XCTAssertTrue(app.staticTexts["SSH 주소를 https 주소로 바꿨습니다. 토큰으로 인증합니다."].exists)
+        XCTAssertTrue(app.buttons["토큰 만들기 ↗"].exists)
+        if let dir { try? XCUIScreen.main.screenshot().pngRepresentation.write(to: URL(filePath: dir).appending(path: "clone-form-ssh.png")) }
+    }
+
+    /// 동기화 시트의 자동 동기화 섹션 (git 볼트 필요)
+    func testAutoSyncSection() throws {
+        try launch(["-LeafShowSync", "YES"])
+        XCTAssertTrue(app.navigationBars["동기화"].waitForExistence(timeout: 10))
+        app.swipeUp(); app.swipeUp()
+        sleep(1)
+        shot("phone-auto-sync")
     }
 
     func testTabs() throws {

@@ -20,6 +20,13 @@ Rust 핵심 라이브러리 `leaf-core` (볼트 스캔, 위키링크, 검색, gi
 7. `[[#헤딩]]`처럼 이름이 비면 같은 문서다.
 8. 코드 블록(``` / ~~~)과 인라인 코드 안의 링크는 링크가 아니다.
 
+### frontmatter 별칭 (aliases)
+
+- 읽는 키: `aliases` 또는 `alias`. 형태: `[a, b]`, `a, b`, `a`, 또는 다음 줄들의 `- a` 목록. 따옴표는 벗긴다. frontmatter(문서 맨 앞 `---` 블록) 밖은 무시.
+- 별칭 키는 하나뿐이다: trim + NFC + 소문자. 경로 접미사나 확장자 변형은 만들지 않는다 (`[[concepts/트랜스포머]]`는 missing). 링크의 `#헤딩`, `|표시`는 떼고 비교한다. (design의 `leaf.js` `LEAF.aliases` 규칙과 같다.)
+- 우선순위: 파일 경로/이름 키가 별칭보다 앞선다 (`[[Bar]]`는 Bar.md 가 있으면 그 파일). 별칭끼리 겹치면 얕은 경로, 같은 깊이면 경로 사전순.
+- 반영: `resolve_wikilink`, `outgoing_links`(resolved), `backlinks`, 깨진 링크 판정 모두. `Vault::aliases() -> Vec<(별칭 원문, 문서 경로)>` 로 앱이 렌더러에 넘긴다.
+
 ### 상대 markdown 링크 `[텍스트](경로)` (백링크용, `Vault::resolve_relative_link`)
 
 - 무시: 빈 값, `#앵커`만, `://` 포함 URL, `mailto:`.
@@ -78,3 +85,24 @@ Rust 핵심 라이브러리 `leaf-core` (볼트 스캔, 위키링크, 검색, gi
 - Windows: WinHTTP 사용, OpenSSL 불필요 (아직 빌드로 확인하지는 못함).
 - Linux CLI: 정적 OpenSSL 로 TLS. CA 인증서는 시스템 경로에서 찾는다(openssl-probe).
 - 확인: `otool -L target/debug/leaf` 에 `/opt/homebrew` 가 없어야 한다. 공개 저장소 TLS 확인: `cargo test -p leaf-core --test remote -- --ignored https_공개`.
+
+## 원격 URL 규칙 (`git::provider_for_url`, `normalize_remote_url`, `remote_url`, `set_remote_url`)
+
+호스팅 지원은 GitHub 를 제대로 하고 나머지는 `generic` 이다. GitLab/Bitbucket 은 `ProviderKind` 에 종류를 더하고 `provider_kind_for_host` 와 `provider_for_url` 의 match 한 곳씩만 고치면 된다.
+
+- 입력 형태: `https://`, `http://`, `ssh://[user@]host[:port]/path`, `git://`, scp 형식 `[user@]host:path`, scheme 없는 `host/path`(첫 세그먼트에 `.` 이 있을 때). `file://`, `/절대경로`, `./상대`, `~`, `C:\...`, 해석 못 하는 값은 로컬 경로로 보고 건드리지 않는다.
+- 호스트는 소문자, 포트와 사용자 정보는 뺀다 (ssh 포트는 https 에 쓸 수 없으므로 버린다).
+- `normalize_remote_url`:
+  - GitHub(`github.com`, `www.github.com`): 어떤 형태든 앞의 두 세그먼트(owner, repo)만 써서 `https://github.com/<owner>/<repo>.git`. `.git`·`/tree/main`·`/blob/...`·쿼리·프래그먼트·URL 속 사용자/토큰 정보는 모두 버린다. owner/repo 가 없으면 그대로.
+  - 그 밖의 호스트: SSH 형식(ssh://, git://, scp)만 `https://<host>/<전체 경로>` 로 바꾸고(`.git` 은 있던 대로), http(s)와 scheme 없는 주소는 그대로.
+- `provider_for_url` → `ProviderInfo{kind(github|generic), host, owner, repo, token_url, username_hint, https_url}`. GitHub 는 owner/repo 가 앞 두 세그먼트, generic 은 owner = 마지막을 뺀 경로(GitLab 서브그룹), repo = 마지막(`.git` 제거). `token_url`: GitHub 만 `https://github.com/settings/personal-access-tokens/new`. `username_hint`: GitHub 는 URL 의 사용자명(`git` 제외), 없으면 `git`(PAT 와 함께 비어 있지 않은 아무 값이면 된다). generic 은 URL 의 사용자명(`git` 제외) 또는 없음. 해석 못 하면 kind=generic, host 빈 문자열.
+- `remote_url(dir)`: origin URL 또는 None. `set_remote_url(dir, url)`: origin 을 바꾸고 push 전용 URL 이 있으면 지운다. 바꾸기 전 값은 호출자가 보관한다.
+
+## 자동 동기화 `git::sync(dir, cred, author, message) -> SyncOutcome` (core · iOS 공통)
+
+1. 로컬 변경(status 항목)이 있으면 `commit_all`. message 가 없거나 빈 값이면 `Update <N> files` (N = 변경 파일 수).
+2. `pull` (위 병합 규칙 그대로). 충돌이면 `conflict` + 파일 목록으로 멈춘다. 1번 커밋은 남고 작업 트리는 바뀌지 않는다. `local_changes` 도 그대로 전달.
+3. 마지막 fetch 한 원격 커밋보다 앞선 커밋이 있으면 `push`. `rejected`(원격이 앞섬)이면 pull 후 한 번만 다시 push 하고, 그래도 거절되면 `rejected` 에러.
+4. 결과 `SyncOutcome{committed, commit_id, received_files(원격에서 받아 반영된 파일 수), pushed_commits(merge 커밋 포함), merged}`. 변경도 원격 변화도 없으면 전부 0/false.
+`push` 가 원격이 앞서 있어 거절되면 `rejected`(이전의 `conflict` 에서 바뀜).
+빈 원격: 원격에 현재 브랜치가 없으면 pull 은 `up_to_date` 로 건너뛰고 push 로 브랜치를 만들며 upstream 을 설정한다. 빈 저장소를 clone 하면 성공하고 로컬 브랜치는 `main`(HEAD 가 가리키는 아직 없는 브랜치). 커밋 없는 로컬에 원격이 이미 내용을 가지면 pull 이 원격 브랜치를 체크아웃한다(겹치는 untracked 파일은 `local_changes`).

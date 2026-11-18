@@ -24,7 +24,17 @@ class LeafWebClient(private val ctx: Context, private val vault: () -> File?) : 
     fun refreshPages() {
         val v = vault() ?: return
         RenderPage.pages = v.walkTopDown().onEnter { it.name != ".git" }.filter { it.isFile }.map { it.relativeTo(v).path }.toList()
+        aliasIndex = buildMap {
+            v.walkTopDown().onEnter { it.name != ".git" }.filter { it.isFile && it.extension.lowercase() == "md" }.forEach { f ->
+                for (a in Aliases.extract(f.readText())) putIfAbsent(key(a), f)
+            }
+        }
+        RenderPage.aliases = aliasIndex.keys.toList()
     }
+
+    /** 별칭 → 문서. 접미사·확장자 변형 없이 NFC+소문자 그대로가 키(core 규칙). */
+    private var aliasIndex: Map<String, File> = emptyMap()
+    private fun key(s: String) = java.text.Normalizer.normalize(s.trim(), java.text.Normalizer.Form.NFC).lowercase()
 
     private val textExt = setOf("md", "markdown", "txt", "json", "yaml", "yml", "csv", "log")
 
@@ -60,6 +70,7 @@ class LeafWebClient(private val ctx: Context, private val vault: () -> File?) : 
     /** 이름(확장자 유무 무관)으로 파일을 찾는다. 실제 해석은 core의 위키링크 규칙을 따라야 한다. */
     private fun find(root: File, name: String): File? =
         root.walkTopDown().firstOrNull { it.isFile && (it.name == name || it.nameWithoutExtension == name) }
+            ?: aliasIndex[key(name)]
 
     private fun mime(path: String) = when (path.substringAfterLast('.').lowercase()) {
         "js", "mjs" -> "text/javascript"

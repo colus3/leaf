@@ -8,6 +8,8 @@ use git2::{
 use serde::Serialize;
 use std::path::Path;
 
+pub use crate::remote::{normalize_remote_url, provider_for_url, remote_url, set_remote_url};
+
 /// HTTPS 인증 정보. GitHub 는 username 에 아무 값(또는 계정명), password 에 PAT.
 #[derive(Debug, Clone)]
 pub struct Credentials {
@@ -78,8 +80,12 @@ pub fn clone(url: &str, dest: impl AsRef<Path>, cred: Option<&Credentials>) -> R
     isolate_config();
     let mut fo = FetchOptions::new();
     fo.remote_callbacks(callbacks(cred));
-    RepoBuilder::new().fetch_options(fo).clone(url, dest.as_ref())?;
-    Ok(())
+    let repo = RepoBuilder::new().fetch_options(fo).clone(url, dest.as_ref())?;
+    // 빈 원격을 clone 하면 HEAD 가 아직 없는 브랜치를 가리킨다 (원격 기본 브랜치 이름이 master 일 수도 있다). 기본은 main.
+    if repo.head().is_err() {
+        repo.set_head("refs/heads/main")?;
+    }
+    Ok(repo).map(|_| ())
 }
 
 /// fetch 후 병합한다. 규칙은 core/README.md "pull 병합 규칙" 참고.
@@ -87,20 +93,62 @@ pub fn clone(url: &str, dest: impl AsRef<Path>, cred: Option<&Credentials>) -> R
 /// - 충돌이 있으면 `Conflict` 에러(files = 충돌 파일). 병합은 메모리에서만 하므로 작업 트리/인덱스/HEAD 는 그대로다.
 /// - 커밋 안 된 로컬 변경이 pull 로 바뀔 파일과 겹치면 `LocalChanges` 에러(files = 겹치는 파일), 아무것도 바꾸지 않는다.
 pub fn pull(dir: impl AsRef<Path>, cred: Option<&Credentials>) -> Result<PullOutcome> {
+    pull_inner(dir.as_ref(), cred).map(|(o, _)| o)
+}
+
+/// 두 번째 값: 원격에 현재 브랜치가 있는가 (없으면 첫 push 가 필요한 빈 원격).
+fn pull_inner(dir: &Path, cred: Option<&Credentials>) -> Result<(PullOutcome, bool)> {
     isolate_config();
     let repo = Repository::open(dir)?;
-    let head = repo.head()?;
-    let branch = head
-        .shorthand()
-        .filter(|_| head.is_branch())
-        .ok_or_else(|| LeafError::new(ErrorKind::Git, "브랜치가 아닌 상태(detached HEAD)에서는 pull 할 수 없음"))?
-        .to_string();
+    // 첫 커밋 전(unborn)에는 HEAD 가 가리키는 브랜치 이름만 있다
+    let unborn_branch = match repo.head() {
+        Ok(_) => None,
+        Err(e) if e.code() == git2::ErrorCode::UnbornBranch => repo
+            .find_reference("HEAD")?
+            .symbolic_target()
+            .and_then(|t| t.strip_prefix("refs/heads/"))
+            .map(String::from),
+        Err(e) => return Err(e.into()),
+    };
+    let head = repo.head().ok();
+    let branch = match (&head, &unborn_branch) {
+        (Some(h), _) => h
+            .shorthand()
+            .filter(|_| h.is_branch())
+            .ok_or_else(|| LeafError::new(ErrorKind::Git, "브랜치가 아닌 상태(detached HEAD)에서는 pull 할 수 없음"))?
+            .to_string(),
+        (None, Some(b)) => b.clone(),
+        _ => return Err(LeafError::new(ErrorKind::Git, "HEAD 를 해석할 수 없음")),
+    };
 
     let mut remote = repo.find_remote("origin")?;
     let mut fo = FetchOptions::new();
     fo.remote_callbacks(callbacks(cred));
-    remote.fetch(&[&branch], Some(&mut fo), None)?;
+    if let Err(e) = remote.fetch(&[&branch], Some(&mut fo), None) {
+        // 빈 저장소이거나 원격에 이 브랜치가 아직 없음: 받을 것이 없다
+        let m = e.message().to_lowercase();
+        if m.contains("couldn't find remote ref") || m.contains("not found") && !m.contains("404") {
+            return Ok((PullOutcome::UpToDate, false));
+        }
+        return Err(e.into());
+    }
+    if repo.find_reference("FETCH_HEAD").ok().and_then(|r| r.target()).is_none() {
+        return Ok((PullOutcome::UpToDate, false));
+    }
+    if head.is_none() {
+        // 로컬에 커밋이 없고 원격에는 있음: 원격 브랜치를 그대로 체크아웃
+        let theirs = repo.find_reference("FETCH_HEAD")?.peel_to_commit()?;
+        let empty = repo.find_tree(repo.treebuilder(None)?.write()?)?;
+        check_local_changes(&repo, &empty, &theirs.tree()?)?;
+        repo.reference(&format!("refs/heads/{branch}"), theirs.id(), false, "leaf: first pull")?;
+        repo.checkout_head(Some(git2::build::CheckoutBuilder::new().safe())).map_err(local_changes_error)?;
+        return Ok((PullOutcome::FastForwarded, true));
+    }
+    let head = head.unwrap();
+    pull_merge(&repo, head, &branch).map(|o| (o, true))
+}
 
+fn pull_merge(repo: &Repository, head: git2::Reference, branch: &str) -> Result<PullOutcome> {
     let fetch_head = repo.find_reference("FETCH_HEAD")?;
     let their_annotated = repo.reference_to_annotated_commit(&fetch_head)?;
     let (analysis, _) = repo.merge_analysis(&[&their_annotated])?;
@@ -265,10 +313,25 @@ pub fn push(dir: impl AsRef<Path>, cred: Option<&Credentials>) -> Result<()> {
     });
     let mut po = PushOptions::new();
     po.remote_callbacks(cb);
-    remote.push(&[format!("{refname}:{refname}")], Some(&mut po))?;
+    let pushed = remote.push(&[format!("{refname}:{refname}")], Some(&mut po));
     drop(po);
+    if let Err(e) = pushed {
+        let m = e.message().to_lowercase();
+        if m.contains("non-fast") || m.contains("not present locally") || m.contains("fast-forward") || m.contains("fastforward") || m.contains("rejected") {
+            return Err(LeafError::new(ErrorKind::Rejected, format!("push 거절됨: {}", e.message())));
+        }
+        return Err(e.into());
+    }
     if let Some(msg) = rejected.into_inner() {
-        return Err(LeafError::new(ErrorKind::Conflict, format!("push 거부됨: {msg}")));
+        return Err(LeafError::new(ErrorKind::Rejected, format!("push 거절됨: {msg}")));
+    }
+    // 첫 push 이면 upstream 을 설정한다 (status 의 ahead/behind 가 동작하도록). 실패해도 push 자체는 성공이다.
+    if let Some(name) = refname.strip_prefix("refs/heads/") {
+        if let Ok(mut b) = repo.find_branch(name, git2::BranchType::Local) {
+            if b.upstream().is_err() {
+                let _ = b.set_upstream(Some(&format!("origin/{name}")));
+            }
+        }
     }
     Ok(())
 }
@@ -280,4 +343,87 @@ pub fn discard_changes(dir: impl AsRef<Path>) -> Result<()> {
     let obj = repo.head()?.peel(git2::ObjectType::Commit)?;
     repo.reset(&obj, ResetType::Hard, None)?;
     Ok(())
+}
+
+/// `sync` 결과.
+#[derive(Debug, Clone, Serialize)]
+pub struct SyncOutcome {
+    /// 로컬 변경을 새로 커밋했는가
+    pub committed: bool,
+    pub commit_id: Option<String>,
+    /// 원격에서 받아 로컬 작업 트리에 반영된 파일 수 (내가 커밋한 파일은 제외)
+    pub received_files: u32,
+    /// 원격으로 보낸 커밋 수 (merge 커밋 포함)
+    pub pushed_commits: u32,
+    /// 병합 커밋이 만들어졌는가
+    pub merged: bool,
+}
+
+/// 자동 동기화: (1) 로컬 변경 commit_all, (2) pull, (3) 보낼 커밋이 있으면 push.
+/// - message 가 None/빈 값이면 "Update N files" (N = 변경 파일 수).
+/// - pull 이 충돌이면 `Conflict`(files = 충돌 파일)로 멈춘다. 1번의 로컬 커밋은 남고 작업 트리는 바뀌지 않는다.
+/// - push 가 거절되면 pull 후 한 번만 더 시도하고, 그래도 거절되면 `Rejected`.
+pub fn sync(dir: impl AsRef<Path>, cred: Option<&Credentials>, author: Option<(&str, &str)>, message: Option<&str>) -> Result<SyncOutcome> {
+    isolate_config();
+    let dir = dir.as_ref();
+    let changed = status(dir)?.entries.len();
+    let mut out = SyncOutcome { committed: false, commit_id: None, received_files: 0, pushed_commits: 0, merged: false };
+    if changed > 0 {
+        let msg = match message.map(str::trim) {
+            Some(m) if !m.is_empty() => m.to_string(),
+            _ => format!("Update {changed} files"),
+        };
+        out.commit_id = Some(commit_all(dir, &msg, author)?);
+        out.committed = true;
+    }
+
+    let repo = Repository::open(dir)?;
+    let start_tree = repo.head().ok().and_then(|h| h.peel_to_commit().ok()).map(|c| c.tree()).transpose()?;
+    let pull_once = |out: &mut SyncOutcome| -> Result<bool> {
+        let (o, has) = pull_inner(dir, cred)?;
+        if o == PullOutcome::Merged {
+            out.merged = true;
+        }
+        Ok(has)
+    };
+    let mut remote_has_branch = pull_once(&mut out)?;
+
+    for attempt in 0..2 {
+        // 커밋이 아직 없으면(빈 볼트 + 빈 원격) 보낼 것이 없다
+        if repo.head().is_err() {
+            break;
+        }
+        let ahead = if remote_has_branch { ahead_of_fetched(&repo)? } else { count_commits(&repo)? };
+        if ahead == 0 {
+            break;
+        }
+        match push(dir, cred) {
+            Ok(()) => {
+                out.pushed_commits = ahead;
+                break;
+            }
+            Err(e) if e.kind == ErrorKind::Rejected && attempt == 0 => remote_has_branch = pull_once(&mut out)?,
+            Err(e) => return Err(e),
+        }
+    }
+
+    if let Ok(now) = repo.head().and_then(|h| h.peel_to_commit()) {
+        let diff = repo.diff_tree_to_tree(start_tree.as_ref(), Some(&now.tree()?), None)?;
+        out.received_files = diff.deltas().len() as u32;
+    }
+    Ok(out)
+}
+
+/// HEAD 에서 닿는 모든 커밋 수 (원격에 브랜치가 없을 때 보낼 커밋 수).
+fn count_commits(repo: &Repository) -> Result<u32> {
+    let mut walk = repo.revwalk()?;
+    walk.push_head()?;
+    Ok(walk.count() as u32)
+}
+
+/// 마지막으로 가져온(FETCH_HEAD) 원격 커밋보다 로컬 HEAD 가 앞선 커밋 수.
+fn ahead_of_fetched(repo: &Repository) -> Result<u32> {
+    let head = repo.head()?.peel_to_commit()?.id();
+    let theirs = repo.find_reference("FETCH_HEAD")?.peel_to_commit()?.id();
+    Ok(repo.graph_ahead_behind(head, theirs)?.0 as u32)
 }

@@ -9,6 +9,10 @@ struct GitError: Error, LocalizedError, Sendable {
         case network
         case conflict
         case nothingToCommit
+        /// push가 원격에 거절됨 (원격이 앞서 있음)
+        case rejected
+        /// 원격에 현재 브랜치가 아직 없음 (빈 저장소의 첫 push)
+        case noUpstream
         /// 커밋 안 된 로컬 변경이 pull로 바뀔 파일과 겹침
         case localChanges
     }
@@ -76,4 +80,15 @@ enum GitPullResult: Sendable, Equatable {
     case fastForwarded(files: Int)
     /// 갈라진 이력을 병합 커밋으로 합침
     case merged(files: Int)
+}
+
+/// `LeafGit.sync` 결과. 변경도 원격 변화도 없으면 전부 0/false.
+struct GitSyncOutcome: Sendable, Equatable {
+    var committed = false
+    var commitMessage: String?
+    /// 원격에서 받아 반영된 파일 수
+    var receivedFiles = 0
+    /// 올린 커밋 수 (merge 커밋 포함)
+    var pushedCommits = 0
+    var merged = false
 }

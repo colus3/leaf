@@ -138,7 +138,7 @@ enum LeafGit {
         }
         let branch = String(cString: name)
         guard var theirs = upstreamOID(repo, branch: branch) else {
-            throw GitError("원격에 ‘\(branch)’ 브랜치가 없습니다.")
+            throw GitError("원격에 ‘\(branch)’ 브랜치가 없습니다.", kind: .noUpstream)
         }
 
         var annotated: OpaquePointer?
@@ -333,6 +333,7 @@ enum LeafGit {
         var options = git_push_options()
         try check(git_push_options_init(&options, UInt32(GIT_PUSH_OPTIONS_VERSION)))
         options.callbacks.credentials = credentialCallback
+        options.callbacks.push_update_reference = pushUpdateCallback
 
         let refspec = strdup("\(refName):\(refName)")
         defer { free(refspec) }
@@ -344,10 +345,78 @@ enum LeafGit {
                 return git_remote_push(remote, &array, &options)
             }
         }
+        if code == GIT_ENONFASTFORWARD.rawValue || auth.rejection != nil {
+            throw GitError("원격에 새 변경이 있어 올리지 못했습니다. 먼저 받아 오세요. (\(auth.rejection ?? "non-fast-forward"))", kind: .rejected)
+        }
         try check(code, auth: auth)
     }
 
+    // MARK: - sync (commit → pull → push)
+
+    /// core의 `git::sync`와 같은 순서: 변경이 있으면 commit, pull(병합), 앞선 커밋이 있으면 push.
+    /// push가 거절되면 pull 후 한 번만 다시 push하고, 그래도 거절이면 `.rejected`.
+    /// 충돌이면 멈추고 로컬 커밋은 남긴다.
+    static func sync(at directory: URL, credentials: GitCredentials?, identity: GitIdentity, message: String?) throws -> GitSyncOutcome {
+        var outcome = GitSyncOutcome()
+        let before = try status(at: directory)
+        if !before.changes.isEmpty {
+            let trimmed = message?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let text: String
+            if !trimmed.isEmpty {
+                text = trimmed
+            } else if before.changes.count == 1 {
+                text = "Update " + (before.changes[0].path as NSString).lastPathComponent
+            } else {
+                text = "Update \(before.changes.count) files"
+            }
+            try commitAll(at: directory, message: text, identity: identity)
+            outcome.committed = true
+            outcome.commitMessage = text
+        }
+
+        func absorb(_ result: GitPullResult) {
+            switch result {
+            case .upToDate: break
+            case .fastForwarded(let n): outcome.receivedFiles += n
+            case .merged(let n):
+                outcome.receivedFiles += n
+                outcome.merged = true
+            }
+        }
+        var hasUpstream = true
+        do {
+            absorb(try pull(at: directory, credentials: credentials, identity: identity))
+        } catch let error as GitError where error.kind == .noUpstream {
+            hasUpstream = false // 빈 저장소의 첫 push
+        }
+
+        var toPush = hasUpstream ? (try status(at: directory).ahead ?? 0) : try commitCount(at: directory)
+        guard toPush > 0 else { return outcome }
+        do {
+            try push(at: directory, credentials: credentials)
+        } catch let error as GitError where error.kind == .rejected {
+            absorb(try pull(at: directory, credentials: credentials, identity: identity))
+            toPush = try status(at: directory).ahead ?? 0 // 병합 커밋이 더해졌을 수 있다
+            try push(at: directory, credentials: credentials)
+        }
+        outcome.pushedCommits = toPush
+        return outcome
+    }
+
     // MARK: - 내부 도우미
+
+    private static func commitCount(at directory: URL) throws -> Int {
+        let repo = try open(directory)
+        defer { git_repository_free(repo) }
+        var walker: OpaquePointer?
+        try check(git_revwalk_new(&walker, repo))
+        defer { git_revwalk_free(walker) }
+        try check(git_revwalk_push_head(walker))
+        var oid = git_oid()
+        var count = 0
+        while git_revwalk_next(&oid, walker) == 0 { count += 1 }
+        return count
+    }
 
     private static func open(_ directory: URL) throws -> OpaquePointer {
         _ = initialized
@@ -419,6 +488,8 @@ enum LeafGit {
 private final class AuthContext: @unchecked Sendable {
     let credentials: GitCredentials?
     var attempts = 0
+    /// push 때 원격이 거절한 ref의 사유
+    var rejection: String?
 
     init(_ credentials: GitCredentials?) {
         self.credentials = (credentials?.isEmpty ?? true) ? nil : credentials
@@ -438,4 +509,12 @@ private let credentialCallback: git_credential_acquire_cb = { out, _, usernameFr
         ? (usernameFromURL.map { String(cString: $0) } ?? "git")
         : credentials.username
     return git_credential_userpass_plaintext_new(out, user, credentials.token)
+}
+
+private let pushUpdateCallback: git_push_update_reference_cb = { _, status, payload in
+    if let status, let payload {
+        let context = Unmanaged<AuthContext>.fromOpaque(payload).takeUnretainedValue()
+        context.rejection = String(cString: status)
+    }
+    return 0
 }
