@@ -1,6 +1,6 @@
 name: Leaf
 options:
-  bundleIdPrefix: app.leaf
+  bundleIdPrefix: com.donghwan
   createIntermediateGroups: true
   deploymentTarget:
     iOS: "18.0"
@@ -10,6 +10,7 @@ settings:
     SWIFT_VERSION: "6.0"
     MARKETING_VERSION: "0.1.0"
     CURRENT_PROJECT_VERSION: "1"
+    DEVELOPMENT_TEAM: 3W5SGW285C
 
 packages:
   libgit2:
@@ -28,20 +29,26 @@ targets:
       - path: ../shared/renderer/web
         type: folder
         buildPhase: resources
+    # 생성 Info.plist에 합쳐지지 않는 키(Files 앱에 Documents 노출, 제자리 열기)는 여기서 따로 넣는다.
+    info:
+      path: Leaf/Info.plist
+      properties:
+        UIFileSharingEnabled: true
+        LSSupportsOpeningDocumentsInPlace: true
     dependencies:
       - package: libgit2
     settings:
       base:
-        PRODUCT_BUNDLE_IDENTIFIER: app.leaf.Leaf
+        PRODUCT_BUNDLE_IDENTIFIER: com.donghwan.leaf
         PRODUCT_NAME: Leaf
         GENERATE_INFOPLIST_FILE: YES
         INFOPLIST_KEY_CFBundleDisplayName: Leaf
+        # HTTPS(OS 기본 암호화)만 쓰므로 수출 규정상 면제
+        INFOPLIST_KEY_ITSAppUsesNonExemptEncryption: NO
         INFOPLIST_KEY_UIApplicationSceneManifest_Generation: YES
         INFOPLIST_KEY_UILaunchScreen_Generation: YES
         INFOPLIST_KEY_UISupportedInterfaceOrientations_iPad: "UIInterfaceOrientationPortrait UIInterfaceOrientationPortraitUpsideDown UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight"
         INFOPLIST_KEY_UISupportedInterfaceOrientations_iPhone: "UIInterfaceOrientationPortrait UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight"
-        INFOPLIST_KEY_UIFileSharingEnabled: YES
-        INFOPLIST_KEY_LSSupportsOpeningDocumentsInPlace: YES
         TARGETED_DEVICE_FAMILY: "1,2"
         SUPPORTS_MACCATALYST: NO
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
@@ -57,7 +64,7 @@ targets:
     settings:
       base:
         GENERATE_INFOPLIST_FILE: YES
-        PRODUCT_BUNDLE_IDENTIFIER: app.leaf.LeafTests
+        PRODUCT_BUNDLE_IDENTIFIER: com.donghwan.leaf.tests
 
   LeafUITests:
     type: bundle.ui-testing
@@ -69,7 +76,7 @@ targets:
     settings:
       base:
         GENERATE_INFOPLIST_FILE: YES
-        PRODUCT_BUNDLE_IDENTIFIER: app.leaf.LeafUITests
+        PRODUCT_BUNDLE_IDENTIFIER: com.donghwan.leaf.uitests
         TEST_TARGET_NAME: Leaf
 
 schemes:

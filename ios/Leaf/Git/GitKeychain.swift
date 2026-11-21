@@ -3,7 +3,7 @@ import Security
 
 /// PAT를 Keychain에 저장한다. 호스트(github.com 등) 하나당 계정 하나.
 enum GitKeychain {
-    private static let service = "app.leaf.git"
+    private static let service = "com.donghwan.leaf.git"
 
     static func load(host: String) -> GitCredentials? {
         let query: [String: Any] = [

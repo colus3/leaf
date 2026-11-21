@@ -41,13 +41,16 @@ struct IndexTests {
     }
 }
 
+/// 저장소의 샘플 볼트(shared/samples/llm-wiki)로 백링크가 잡히는지 확인한다.
 struct SampleVaultTests {
     @Test func sampleBacklinks() throws {
-        let root = URL(filePath: "/private/tmp/claude-501/-Users-colus3-Workspaces-study-leaf/3469b76a-5d20-4ec5-95fa-1c85f57518ff/scratchpad/vault", directoryHint: .isDirectory).resolvingSymlinksInPath()
-        let snapshot = VaultScanner.scan(root: root)
-        let t = snapshot.files.first { $0.name == "Transformer.md" }!.url
-        print("BL", snapshot.backlinks.keys.map(\.path), t.path, snapshot.texts.count)
-        #expect(!(snapshot.backlinks[t.standardizedFileURL] ?? []).isEmpty)
+        // 이 파일 위치(ios/LeafTests)에서 저장소 루트를 찾는다. 없으면(번들만 실행하는 환경) 건너뛴다.
+        let repoRoot = URL(filePath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+        let root = repoRoot.appending(path: "shared/samples/llm-wiki", directoryHint: .isDirectory)
+        guard FileManager.default.fileExists(atPath: root.path) else { return }
+        let snapshot = VaultScanner.scan(root: root.resolvingSymlinksInPath())
+        let transformer = try #require(snapshot.files.first { $0.name == "Transformer.md" }).url
+        #expect(!(snapshot.backlinks[transformer.standardizedFileURL] ?? []).isEmpty)
     }
 }
 
