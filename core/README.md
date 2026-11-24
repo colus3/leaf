@@ -106,3 +106,19 @@ Rust 핵심 라이브러리 `leaf-core` (볼트 스캔, 위키링크, 검색, gi
 4. 결과 `SyncOutcome{committed, commit_id, received_files(원격에서 받아 반영된 파일 수), pushed_commits(merge 커밋 포함), merged}`. 변경도 원격 변화도 없으면 전부 0/false.
 `push` 가 원격이 앞서 있어 거절되면 `rejected`(이전의 `conflict` 에서 바뀜).
 빈 원격: 원격에 현재 브랜치가 없으면 pull 은 `up_to_date` 로 건너뛰고 push 로 브랜치를 만들며 upstream 을 설정한다. 빈 저장소를 clone 하면 성공하고 로컬 브랜치는 `main`(HEAD 가 가리키는 아직 없는 브랜치). 커밋 없는 로컬에 원격이 이미 내용을 가지면 pull 이 원격 브랜치를 체크아웃한다(겹치는 untracked 파일은 `local_changes`).
+
+## MCP 서버 (`mcp` 모듈, `leaf mcp`)
+
+사용법과 도구 목록은 `cli/README.md`. 구조:
+
+- `mcp::protocol` — JSON-RPC 2.0 메시지 생성(`request`/`notification`/`response`/`error_response`), `RpcError`, 버전 협상(`negotiate_version`), `Tool`, `ToolResult`. 방향에 의존하지 않아 나중에 만들 **MCP 클라이언트**(앱이 외부 MCP 서버를 플러그인으로 호출)도 그대로 쓴다(`from_json` 들은 클라이언트용).
+- `mcp::server` — 전송과 무관한 `Server<P: ToolProvider>`: `handle_line(&str) -> Option<String>` 과 줄 단위 `serve(BufRead, Write)`. 도구 묶음은 `ToolProvider` 트레이트로 갈아 끼운다.
+- `mcp::vault_tools::VaultTools` — 볼트 읽기 전용 도구. 호출마다 `refresh()`.
+- `mcp::serve_stdio(vault)` — CLI 가 부르는 진입점.
+
+설계 선택:
+- **공식 SDK `rmcp` 를 쓰지 않고 serde_json 으로 직접 구현**했다. rmcp 는 tokio 비동기 런타임·schemars·매크로 등을 끌어와 정적 단일 바이너리가 커지고 빌드가 무거워지는데, 필요한 것은 동기 stdio 위의 initialize/ping/tools 세 가지뿐이다(약 300줄). serde_json 은 serde 와 함께 이미 workspace 에 있다. 클라이언트 단계에서 HTTP(Streamable HTTP)·OAuth·sampling 까지 필요해지면 그때 rmcp 로 갈아타는 것을 다시 검토한다.
+- **core 에 둔 이유**: CLI 뿐 아니라 desktop 도 같은 서버를 띄울 수 있고(예: 앱이 연 볼트를 MCP 로 노출), 클라이언트가 프로토콜 타입을 재사용한다. 볼트 로직과 같은 크레이트라 도구가 core 내부 규칙(위키링크 해석 등)을 그대로 쓴다.
+- 오류 구분: 없는 도구·없는 메서드·잘못된 params 모양·initialize 전 호출은 JSON-RPC error(-32602/-32601/-32600), 도구 실행 실패(없는 문서, 잘못된 인자 값, 볼트 밖 경로)는 `isError: true` 결과 — LLM 이 보고 고칠 수 있게.
+- 보안: 문서는 스캔 인덱스(숨김 항목 제외)에서만 찾고, `..`·드라이브 문자·UNC 는 거부, 읽기 직전 canonicalize 해서 볼트 루트 안인지 확인한다(심볼릭 링크 탈출 차단).
+- batch(JSON 배열)는 2025-06-18 사양에서 빠졌지만 옛 클라이언트를 위해 각각 처리해 배열로 답한다.

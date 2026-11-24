@@ -5,6 +5,7 @@
 pub mod error;
 pub mod git;
 pub mod links;
+pub mod mcp;
 pub mod remote;
 pub mod search;
 pub mod title;

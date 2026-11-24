@@ -2,12 +2,13 @@
 use leaf_core::{FileKind, FileNode, Vault};
 use std::process::ExitCode;
 
-const USAGE: &str = "사용법: leaf [-C 볼트경로] <ls|read|search|links|pull> [인자]
+const USAGE: &str = "사용법: leaf [-C 볼트경로] <ls|read|search|links|pull|mcp> [인자]
   ls [경로]        파일 트리
   read <문서>      문서 읽기 (이름 또는 경로, 위키링크 규칙)
   search <질의>    전체 검색
   links <문서>     나가는 링크와 백링크
   pull             git pull (fast-forward)
+  mcp              볼트를 MCP 서버로 제공 (stdio, 읽기 전용)
   PAT 는 환경변수 LEAF_GIT_USER / LEAF_GIT_TOKEN";
 
 fn main() -> ExitCode {
@@ -65,6 +66,11 @@ fn run() -> Result<(), String> {
             for b in vault.backlinks(&p) {
                 println!("  {}:{}: {}", b.source, b.line, b.snippet);
             }
+        }
+        "mcp" => {
+            // stdout 은 MCP 프로토콜 전용. 로그는 stderr 로만 쓴다.
+            eprintln!("leaf mcp: 볼트 {} 제공 (stdio, 읽기 전용)", vault.root().display());
+            leaf_core::mcp::serve_stdio(vault).map_err(|e| format!("MCP 입출력 오류: {e}"))?;
         }
         "pull" => {
             let cred = std::env::var("LEAF_GIT_TOKEN").ok().map(|token| leaf_core::Credentials {

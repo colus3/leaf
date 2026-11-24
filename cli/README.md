@@ -1,3 +1,65 @@
 # cli
 
 Linux CLI (문서를 텍스트로 읽기). 지금은 가능성 확인 단계. 담당: core 에이전트.
+
+```sh
+leaf [-C 볼트경로] ls [경로] | read <문서> | search <질의> | links <문서> | pull | mcp
+```
+
+## `leaf mcp` — 볼트를 MCP 서버로 제공
+
+Claude Code·Claude Desktop 같은 AI 도구가 볼트를 검색·읽기 할 수 있게 [MCP](https://modelcontextprotocol.io) 서버로 띄운다.
+LLM 이 위키를 쓰기 전에 기존 문서를 찾아보고, 쓰려는 `[[링크]]` 대상이 실제로 있는지 확인하는 용도다.
+
+- 전송: stdio (JSON-RPC 2.0, 한 줄에 메시지 하나). stdout 은 프로토콜 전용, 로그는 stderr.
+- 프로토콜 버전: `2025-11-25`(최신), `2025-06-18`, `2025-03-26`, `2024-11-05`. 클라이언트가 요청한 버전을 지원하면 그대로, 아니면 최신으로 답한다.
+- **읽기 전용**이다. 쓰기 도구는 없다. 볼트 밖 경로(`..`, 절대 드라이브 경로, 볼트 밖을 가리키는 심볼릭 링크)와 숨김 항목(`.git` 등)은 읽을 수 없다.
+- 도구를 부를 때마다 볼트를 다시 스캔하므로, LLM 이 그사이 쓴 파일도 바로 보인다.
+
+| 도구 | 인자 | 결과 |
+|---|---|---|
+| `vault_info` | – | 홈 문서(`index.md`/`wiki/index.md` ...), `log.md`, 종류별 파일 수 |
+| `list_files` | `path?` | 파일 목록(재귀) + markdown 제목 |
+| `read_document` | `name` | 문서 본문. 이름·경로·`[[링크]]` 모두 위키링크 규칙으로 해석. PDF·이미지는 오류 |
+| `search` | `query`, `limit?`(기본 20, 최대 200) | 파일명 매칭 + 줄 단위 본문 매칭 |
+| `links` | `name` | 나가는 위키링크(`resolved`, `exists`)와 백링크 |
+| `resolve_wikilink` | `names[]` | 각 이름의 존재 여부와 경로, 없는 이름 목록(`missing`) |
+
+결과는 `structuredContent`(JSON)와 같은 내용의 text 콘텐츠로 함께 준다(`read_document`는 경로 줄 + 본문).
+없는 문서·잘못된 인자 같은 실행 오류는 `isError: true` 결과로, 없는 도구·없는 메서드·initialize 전 호출은 JSON-RPC error 로 낸다.
+
+### Claude Code 에 등록
+
+```sh
+cargo build --release -p leaf-cli        # target/release/leaf
+claude mcp add leaf -- /path/to/leaf -C ~/wiki mcp
+# 모든 프로젝트에서 쓰려면: claude mcp add --scope user leaf -- /path/to/leaf -C ~/wiki mcp
+```
+
+### Claude Desktop 설정
+
+`~/Library/Application Support/Claude/claude_desktop_config.json` (Windows: `%APPDATA%\Claude\claude_desktop_config.json`).
+경로는 절대경로로 쓴다(`~` 는 펼쳐지지 않는다).
+
+```json
+{
+  "mcpServers": {
+    "leaf": {
+      "command": "/path/to/leaf",
+      "args": ["-C", "/Users/me/wiki", "mcp"]
+    }
+  }
+}
+```
+
+### 손으로 확인
+
+```sh
+printf '%s\n' \
+  '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"sh","version":"0"}}}' \
+  '{"jsonrpc":"2.0","method":"notifications/initialized"}' \
+  '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"resolve_wikilink","arguments":{"names":["Transformer","없는 문서"]}}}' \
+  | leaf -C shared/samples/llm-wiki mcp
+```
+
+구현은 `core/src/mcp/` (설계 이유는 `core/README.md` 의 MCP 절), 테스트는 `core/tests/mcp.rs`, `cli/tests/mcp_stdio.rs`.
