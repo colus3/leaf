@@ -1,0 +1,2 @@
+# TestFlight 업로드용 로컬 설정 (App Store Connect API 키 ID·Issuer ID). 예시는 .testflight.env.example
+.testflight.env
