@@ -45,6 +45,13 @@ enum LeafGit {
         return true
     }
 
+    /// origin 원격 주소만 가볍게 읽는다. 저장소가 아니거나 origin이 없으면 nil.
+    static func remoteURL(at directory: URL) -> String? {
+        guard let repo = try? open(directory) else { return nil }
+        defer { git_repository_free(repo) }
+        return remoteURL(repo)
+    }
+
     static func status(at directory: URL) throws -> GitStatus {
         let repo = try open(directory)
         defer { git_repository_free(repo) }

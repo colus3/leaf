@@ -200,7 +200,10 @@ struct SyncStatusBar: View {
         if sync.lastFailed, let message = sync.lastMessage {
             return (LeafColor.red, "▲ " + message.prefix(24))
         }
-        if let failure = sync.autoFailure { return (LeafColor.orange, "올리지 못함 · \(failure.prefix(20))") }
+        // 자동 동기화가 멈춘 상태임을 함께 알린다. 누르면 동기화 화면에서 이유와 [다시 시도]가 보인다.
+        if let failure = sync.autoFailure {
+            return (LeafColor.orange, "\(failure.title) · \(failure.reason.prefix(16)) · 자동 멈춤")
+        }
         if sync.isOffline { return (LeafColor.gray, "○ 오프라인") }
         guard let status = sync.status else { return (LeafColor.gray, "상태 확인 중") }
         if status.changes.contains(where: { $0.kind == .conflicted }) { return (LeafColor.red, "▲ 충돌") }

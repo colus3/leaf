@@ -211,8 +211,17 @@ struct SyncView: View {
                 Label("충돌로 자동 동기화가 멈췄습니다. [지금 동기화]로 다시 시도하세요.", systemImage: "pause.circle")
                     .font(.callout).foregroundStyle(LeafColor.red)
             } else if let failure = sync.autoFailure {
-                Label("자동 동기화 오류: \(failure). 해결 뒤 [지금 동기화]를 누르세요.", systemImage: "exclamationmark.triangle")
+                Label("자동 동기화를 멈췄습니다 — \(failure.title): \(failure.reason)", systemImage: "exclamationmark.triangle")
                     .font(.callout).foregroundStyle(LeafColor.orange)
+                if failure.kind == .authentication {
+                    Text("아래 인증에 토큰(PAT)을 다시 저장하면 자동 동기화가 다시 시작됩니다.")
+                        .font(.caption).foregroundStyle(LeafColor.muted)
+                    Button("토큰 다시 입력") { isTokenFocused = true }
+                        .buttonStyle(.bordered)
+                }
+                Button("다시 시도") { sync.retryAuto() }
+                    .buttonStyle(.bordered)
+                    .disabled(sync.isBusy || sync.isAutoRunning)
             } else if sync.isOffline {
                 Label("오프라인입니다. 연결되면 다시 시도합니다.", systemImage: "wifi.slash")
                     .font(.callout).foregroundStyle(LeafColor.muted)
