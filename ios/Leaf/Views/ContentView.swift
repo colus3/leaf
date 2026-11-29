@@ -8,6 +8,8 @@ struct ContentView: View {
     @State private var compactColumn: NavigationSplitViewColumn = .sidebar
     @State private var columnVisibility: NavigationSplitViewVisibility = .automatic
     @State private var isSearchSheetShown = false
+    /// 백그라운드에 다녀왔는지 (활성화될 때 다시 스캔할지 판단)
+    @State private var wasInBackground = false
 
     var body: some View {
         #if DEBUG
@@ -145,10 +147,13 @@ struct ContentView: View {
         } message: { request in
             Text("‘\(request.name)’ 문서가 아직 없습니다. 현재 문서와 같은 폴더에 만들고 편집기로 엽니다.")
         }
-        // 앱으로 돌아올 때 외부에서 바뀐 파일(다른 앱, Files 등)을 다시 읽는다.
+        // 백그라운드에서 돌아올 때 외부에서 바뀐 파일(다른 앱, Files 등)을 다시 읽고 받는다.
+        // 실행 직후의 첫 활성화는 건너뛴다: 볼트를 열면서 이미 스캔·자동 받기를 시작했으므로 두 번 돌게 된다.
         .onChange(of: scenePhase) { _, phase in
+            if phase == .background { wasInBackground = true }
             guard workspace.rootURL != nil else { return }
-            if phase == .active {
+            if phase == .active, wasInBackground {
+                wasInBackground = false
                 if !workspace.isEditing { workspace.rescan() }
                 workspace.sync.autoPull(reason: .activation)
             } else if phase == .background {

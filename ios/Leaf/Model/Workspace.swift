@@ -8,7 +8,10 @@ final class Workspace {
     private(set) var rootURL: URL?
     private(set) var tree: [FileNode] = []
     private(set) var files: [FileNode] = []
-    private(set) var selection: URL?
+    private(set) var selection: URL? {
+        // 새로 연 문서는 그 시점의 파일 상태로 그려지므로, 다음 스캔에서 비교할 기준으로 기록한다.
+        didSet { if selection != oldValue { displayedStamp = selection.flatMap(FileStamp.init) } }
+    }
     /// 선택된 문서 안에서 스크롤할 위치 (헤딩 id)
     private(set) var fragment: String?
     /// 값이 바뀌면 열린 문서를 다시 렌더링한다.
@@ -46,6 +49,11 @@ final class Workspace {
     private(set) var homeURL: URL?
     /// 변경 기록 문서 (log.md 또는 wiki/log.md)
     private(set) var logURL: URL?
+    /// 열린 문서가 마지막으로 그려질 때의 파일 상태. 스캔 후 이 값이 그대로면 다시 그리지 않는다.
+    @ObservationIgnored private var displayedStamp: FileStamp?
+    /// 스캔이 진행 중이면 새 요청은 합쳐 두었다가 끝난 뒤 한 번만 다시 스캔한다.
+    @ObservationIgnored private(set) var isScanning = false
+    @ObservationIgnored private var pendingScan: (selectHome: Bool, forceReload: Bool)?
     private var backStack: [URL] = []
     private var forwardStack: [URL] = []
     private var scopedURL: URL?
@@ -57,6 +65,9 @@ final class Workspace {
     var canGoForward: Bool { !forwardStack.isEmpty }
 
     init() {
+        #if DEBUG
+        PerfTrace.begin("launch")
+        #endif
         sync.onFilesChanged = { [weak self] in self?.rescan() }
         watcher.onChange = { [weak self] in self?.rescan() }
         #if DEBUG
@@ -102,10 +113,26 @@ final class Workspace {
         rescan(selectHome: true)
     }
 
-    func rescan(selectHome: Bool = false) {
+    /// 볼트를 다시 훑어 트리·인덱스를 갱신한다.
+    /// - selectHome: 끝난 뒤 (선택이 없으면) 홈 문서를 연다.
+    /// - forceReload: 열린 문서의 파일이 그대로여도 다시 그린다 (새로고침 버튼, 저장).
+    ///   아니면 열린 문서 파일이 바뀌었거나 파일 목록이 달라졌을 때만 다시 그린다.
+    func rescan(selectHome: Bool = false, forceReload: Bool = false) {
         guard let root = rootURL else { return }
+        if isScanning {
+            pendingScan = (selectHome || pendingScan?.selectHome == true, forceReload || pendingScan?.forceReload == true)
+            return
+        }
+        isScanning = true
         sync.refresh()
         Task {
+            defer {
+                isScanning = false
+                if let pending = pendingScan {
+                    pendingScan = nil
+                    rescan(selectHome: pending.selectHome, forceReload: pending.forceReload)
+                }
+            }
             #if DEBUG
             let scanStart = Date()
             #endif
@@ -116,6 +143,8 @@ final class Workspace {
             PerfTrace.note("vault scan \(snapshot.files.count) files: \(Int(Date().timeIntervalSince(scanStart) * 1000))ms")
             #endif
             guard root == rootURL else { return }
+            let previousSelection = selection
+            let pagesChanged = snapshot.pagePaths != pagePaths || snapshot.aliasNames != aliasNames
             tree = snapshot.tree
             files = snapshot.files
             linkIndex = snapshot.linkIndex
@@ -140,7 +169,20 @@ final class Workspace {
             if selectHome || selection == nil {
                 selection = selection ?? homeURL
             }
-            reloadToken += 1
+            if forceReload || pagesChanged || selection != previousSelection || needsReload(selection) {
+                displayedStamp = selection.flatMap(FileStamp.init)
+                reloadToken += 1
+            }
+        }
+    }
+
+    /// 열린 문서를 다시 그려야 하는지. markdown·텍스트는 그 파일만 보면 되지만,
+    /// HTML·PDF·이미지는 다른 볼트 파일(스크립트, 이미지)을 쓸 수 있으므로 항상 다시 그린다.
+    private func needsReload(_ url: URL?) -> Bool {
+        guard let url else { return false }
+        switch DocumentKind(url: url) {
+        case .markdown, .text: return FileStamp(url) != displayedStamp
+        default: return true
         }
     }
 
@@ -231,7 +273,7 @@ final class Workspace {
     }
 
     func reload() {
-        rescan()
+        rescan(forceReload: true)
     }
 
     #if DEBUG
@@ -275,7 +317,7 @@ final class Workspace {
         }
         try Data(text.utf8).write(to: url, options: .atomic)
         // 본문 검색·백링크 인덱스와 git 상태도 함께 갱신한다 (rescan이 reloadToken을 올린다).
-        rescan()
+        rescan(forceReload: true)
         sync.scheduleAutoPush()
     }
 
@@ -397,6 +439,21 @@ final class Workspace {
     private func stopAccessing() {
         scopedURL?.stopAccessingSecurityScopedResource()
         scopedURL = nil
+    }
+}
+
+/// 파일 내용이 바뀌었는지 가볍게 비교하기 위한 수정 시각·크기·inode.
+/// URL.resourceValues는 URL 인스턴스에 값이 캐시되므로 매번 파일 시스템에서 직접 읽는다.
+struct FileStamp: Equatable {
+    let modified: Date?
+    let size: Int?
+    let inode: Int?
+
+    init?(_ url: URL) {
+        guard let attributes = try? FileManager.default.attributesOfItem(atPath: url.path) else { return nil }
+        modified = attributes[.modificationDate] as? Date
+        size = (attributes[.size] as? NSNumber)?.intValue
+        inode = (attributes[.systemFileNumber] as? NSNumber)?.intValue
     }
 }
 
