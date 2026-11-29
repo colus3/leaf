@@ -6,7 +6,17 @@ struct SidebarView: View {
     @State private var contentHits: [SearchHit] = []
 
     var body: some View {
+        #if DEBUG
+        let _ = PerfTrace.mark("SidebarView.body")
+        #endif
         @Bindable var workspace = workspace
+        // 행마다 다시 계산하지 않도록 한 번만 만든다. (행 수 × 볼트 파일 수로 커져 문서 전환이 수 초씩 멈췄었다)
+        let context = RowContext(
+            changeKinds: changeKinds,
+            logURL: workspace.logURL,
+            selection: workspace.selection,
+            rootPath: workspace.rootURL?.path ?? ""
+        )
         List(selection: selection) {
             if query.isEmpty {
                 if workspace.homeURL != nil || workspace.logURL != nil {
@@ -16,14 +26,14 @@ struct SidebarView: View {
                     }
                 }
                 OutlineGroup(workspace.tree, children: \.children) { node in
-                    row(node)
+                    row(node, context)
                 }
                 .listRowBackground(Color.clear)
             } else {
                 if !searchResults.isEmpty {
                     Section("파일 이름") {
                         ForEach(searchResults) { node in
-                            row(node, showPath: true)
+                            row(node, context, showPath: true)
                         }
                     }
                 }
@@ -80,9 +90,17 @@ struct SidebarView: View {
         Dictionary(workspace.sync.status?.changes.map { ($0.path, $0.kind) } ?? [], uniquingKeysWith: { first, _ in first })
     }
 
-    private func changeColor(_ node: FileNode) -> Color? {
-        guard !node.isDirectory else { return nil }
-        switch changeKinds[workspace.relativePath(of: node.url)] {
+    /// 행을 그릴 때 필요한, 행과 무관한 값들
+    private struct RowContext {
+        let changeKinds: [String: GitFileChange.Kind]
+        let logURL: URL?
+        let selection: URL?
+        let rootPath: String
+    }
+
+    private func changeColor(_ node: FileNode, _ context: RowContext) -> Color? {
+        guard !node.isDirectory, !context.changeKinds.isEmpty else { return nil }
+        switch context.changeKinds[VaultScanner.relativePath(of: node.url, rootPath: context.rootPath)] {
         case .added: return LeafColor.green
         case .modified, .deleted: return LeafColor.yellow
         case .conflicted: return LeafColor.red
@@ -90,13 +108,16 @@ struct SidebarView: View {
         }
     }
 
-    private func row(_ node: FileNode, showPath: Bool = false) -> some View {
-        Label {
+    private func row(_ node: FileNode, _ context: RowContext, showPath: Bool = false) -> some View {
+        let name = displayName(node, context)
+        let color = changeColor(node, context)
+        let kind = node.kind
+        return Label {
             VStack(alignment: .leading, spacing: 1) {
                 HStack(spacing: LeafSpace.sm) {
-                    Text(displayName(node))
+                    Text(name)
                         .lineLimit(1)
-                    if let color = changeColor(node) {
+                    if let color {
                         Circle().fill(color).frame(width: 6, height: 6)
                     }
                 }
@@ -108,16 +129,16 @@ struct SidebarView: View {
                 }
             }
         } icon: {
-            Image(systemName: node.kind.systemImage)
+            Image(systemName: kind.systemImage)
                 .foregroundStyle(node.isDirectory ? LeafColor.accent : LeafColor.muted)
         }
-        .foregroundStyle(node.kind.isViewable || node.isDirectory ? LeafColor.fg : LeafColor.muted)
-        .listRowBackground(node.url == workspace.selection ? LeafColor.accentSoft : Color.clear)
+        .foregroundStyle(kind.isViewable || node.isDirectory ? LeafColor.fg : LeafColor.muted)
+        .listRowBackground(node.url == context.selection ? LeafColor.accentSoft : Color.clear)
         .tag(node.url)
     }
 
-    private func displayName(_ node: FileNode) -> String {
-        if node.url == workspace.logURL { return "변경 기록" }
+    private func displayName(_ node: FileNode, _ context: RowContext) -> String {
+        if node.url == context.logURL { return "변경 기록" }
         return node.kind == .markdown ? node.url.deletingPathExtension().lastPathComponent : node.name
     }
 

@@ -20,6 +20,22 @@ struct LeafWebView {
         config.websiteDataStore = .nonPersistent()
         config.setURLSchemeHandler(context.coordinator.schemeHandler, forURLScheme: LeafURL.scheme)
         config.preferences.isElementFullscreenEnabled = true
+        #if DEBUG
+        PerfTrace.mark("makeWebView (new WKWebView)")
+        if PerfTrace.isEnabled {
+            // 웹뷰 안의 타이밍: 문서 파싱 시작 → leaf.js 렌더 끝
+            let js = """
+            window.__leafT0 = performance.now();
+            document.addEventListener('DOMContentLoaded', () => {
+              const nav = performance.getEntriesByType('navigation')[0] || {};
+              const res = performance.getEntriesByType('resource').map(r => r.name.split('/').pop() + ':' + Math.round(r.duration)).join(' ');
+              webkit.messageHandlers.leafPerf.postMessage(`docStart=${Math.round(window.__leafT0)} domContentLoaded=${Math.round(performance.now())} responseEnd=${Math.round(nav.responseEnd||0)} res=[${res}]`);
+            });
+            """
+            config.userContentController.addUserScript(WKUserScript(source: js, injectionTime: .atDocumentStart, forMainFrameOnly: true))
+            config.userContentController.add(context.coordinator, name: "leafPerf")
+        }
+        #endif
 
         let webView = WKWebView(frame: .zero, configuration: config)
         webView.navigationDelegate = context.coordinator
@@ -37,7 +53,7 @@ struct LeafWebView {
     }
 
     @MainActor
-    final class Coordinator: NSObject, WKNavigationDelegate, WKUIDelegate {
+    final class Coordinator: NSObject, WKNavigationDelegate, WKUIDelegate, WKScriptMessageHandler {
         let workspace: Workspace
         let schemeHandler = LeafSchemeHandler()
         private var loadedURL: URL?
@@ -48,7 +64,27 @@ struct LeafWebView {
             schemeHandler.workspace = workspace
         }
 
+        func userContentController(_ controller: WKUserContentController, didReceive message: WKScriptMessage) {
+            #if DEBUG
+            PerfTrace.mark("JS: \(message.body)")
+            #endif
+        }
+
+        #if DEBUG
+        func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
+            PerfTrace.mark("didCommit")
+        }
+
+        func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+            PerfTrace.mark("didFinish ✅")
+            workspace.benchNext()
+        }
+        #endif
+
         func load(_ url: URL, token: Int, in webView: WKWebView) {
+            #if DEBUG
+            PerfTrace.mark("updateUIView → load \(url == loadedURL && token == loadedToken ? "(skip)" : "")")
+            #endif
             guard url != loadedURL || token != loadedToken else { return }
             let sameDocument = loadedToken == token && url.withoutFragment == loadedURL?.withoutFragment
             loadedURL = url

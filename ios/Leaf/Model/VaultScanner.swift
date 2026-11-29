@@ -4,6 +4,8 @@ import Foundation
 struct VaultSnapshot: Sendable {
     var tree: [FileNode] = []
     var files: [FileNode] = []
+    /// `files`와 같은 순서의 볼트 상대경로 (렌더러 window.LEAF.pages, 홈·변경 기록 찾기용)
+    var pagePaths: [String] = []
     /// 위키링크 해석용: 소문자 키 → 파일 URL
     var linkIndex: [String: URL] = [:]
     /// 본문 검색용: markdown·텍스트 파일의 내용
@@ -48,6 +50,7 @@ enum VaultScanner {
             return $0.url.path.lowercased() < $1.url.path.lowercased()
         }
         let rootPath = root.standardizedFileURL.path
+        snapshot.pagePaths = snapshot.files.map { relativePath(of: $0.url, rootPath: rootPath) }
         for file in sorted {
             for key in linkKeys(for: file.url, rootPath: rootPath) where snapshot.linkIndex[key] == nil {
                 snapshot.linkIndex[key] = file.url
@@ -254,9 +257,17 @@ enum VaultScanner {
     }
 
     static func relativePath(of url: URL, rootPath: String) -> String {
-        let path = url.standardizedFileURL.path
+        // 스캔한 URL은 이미 standardized라서 대부분 바로 잘라 쓸 수 있다.
+        // standardizedFileURL은 호출마다 수십 µs가 들어 사이드바 행마다 부르면 문서 전환이 수 초씩 멈췄다.
+        let raw = url.path
+        let path = raw.hasPrefix(rootPath) && isStandardized(raw) ? raw : url.standardizedFileURL.path
         guard path.hasPrefix(rootPath) else { return url.lastPathComponent }
         return String(path.dropFirst(rootPath.count)).trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+    }
+
+    /// `.`/`..` 경로 성분이 없으면 standardizedFileURL을 거치지 않아도 같은 경로다.
+    private static func isStandardized(_ path: String) -> Bool {
+        !path.contains("/./") && !path.contains("/../") && !path.hasSuffix("/.") && !path.hasSuffix("/..")
     }
 
     private static func children(of directory: URL, files: inout [FileNode]) -> [FileNode] {

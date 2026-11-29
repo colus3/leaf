@@ -12,12 +12,18 @@ final class LeafSchemeHandler: NSObject, WKURLSchemeHandler {
 
     func webView(_ webView: WKWebView, start urlSchemeTask: any WKURLSchemeTask) {
         guard let url = urlSchemeTask.request.url else { return }
+        #if DEBUG
+        PerfTrace.mark("scheme start \(url.host() ?? "")\(url.path(percentEncoded: false))")
+        let (status, data, mimeType) = PerfTrace.measure("scheme \(url.lastPathComponent)") { response(for: url) }
+        #else
         let (status, data, mimeType) = response(for: url)
+        #endif
         let headers = [
             "Content-Type": mimeType,
             "Content-Length": String(data.count),
             "Access-Control-Allow-Origin": "*",
-            "Cache-Control": "no-store",
+            // 번들 파일(leaf://app)은 바뀌지 않으니 캐시를 허용하고, 볼트 파일은 항상 새로 읽는다.
+            "Cache-Control": url.host() == LeafURL.appHost ? "max-age=31536000, immutable" : "no-store",
         ]
         let response = HTTPURLResponse(url: url, statusCode: status, httpVersion: "HTTP/1.1", headerFields: headers)!
         urlSchemeTask.didReceive(response)
@@ -59,6 +65,9 @@ final class LeafSchemeHandler: NSObject, WKURLSchemeHandler {
             guard let data = try? Data(contentsOf: file) else { return notFound(file.path) }
             let source = String(decoding: data, as: UTF8.self)
             let mode: RenderPage.Mode = if case .text(let language) = kind { .code(language: language) } else { .markdown }
+            #if DEBUG
+            PerfTrace.note("pages=\(workspace?.pagePaths.count ?? 0) source=\(data.count)B")
+            #endif
             let html = RenderPage.html(source: source, mode: mode, title: file.lastPathComponent, pages: workspace?.pagePaths ?? [], aliases: workspace?.aliasNames ?? [])
             return (200, Data(html.utf8), "text/html; charset=utf-8")
         default:

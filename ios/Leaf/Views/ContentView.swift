@@ -10,6 +10,9 @@ struct ContentView: View {
     @State private var isSearchSheetShown = false
 
     var body: some View {
+        #if DEBUG
+        let _ = PerfTrace.mark("ContentView.body")
+        #endif
         @Bindable var workspace = workspace
 
         NavigationSplitView(columnVisibility: $columnVisibility, preferredCompactColumn: $compactColumn) {

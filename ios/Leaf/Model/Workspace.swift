@@ -40,6 +40,12 @@ final class Workspace {
     private(set) var texts: [URL: String] = [:]
     /// frontmatter aliases 원문 (렌더러에 넘김)
     private(set) var aliasNames: [String] = []
+    /// 볼트 파일의 상대경로 목록 (렌더러에 넘겨 없는 위키링크를 표시). 스캔할 때 한 번 만든다.
+    private(set) var pagePaths: [String] = []
+    /// 홈 문서 (index.md, wiki/index.md 등)
+    private(set) var homeURL: URL?
+    /// 변경 기록 문서 (log.md 또는 wiki/log.md)
+    private(set) var logURL: URL?
     private var backStack: [URL] = []
     private var forwardStack: [URL] = []
     private var scopedURL: URL?
@@ -100,9 +106,15 @@ final class Workspace {
         guard let root = rootURL else { return }
         sync.refresh()
         Task {
+            #if DEBUG
+            let scanStart = Date()
+            #endif
             let snapshot = await Task.detached(priority: .userInitiated) {
                 VaultScanner.scan(root: root)
             }.value
+            #if DEBUG
+            PerfTrace.note("vault scan \(snapshot.files.count) files: \(Int(Date().timeIntervalSince(scanStart) * 1000))ms")
+            #endif
             guard root == rootURL else { return }
             tree = snapshot.tree
             files = snapshot.files
@@ -110,6 +122,8 @@ final class Workspace {
             texts = snapshot.texts
             aliasNames = snapshot.aliasNames
             backlinks = snapshot.backlinks
+            pagePaths = snapshot.pagePaths
+            (homeURL, logURL) = Self.specialDocuments(files: snapshot.files, paths: snapshot.pagePaths)
             watcher.update(directories: [root] + Self.directories(in: snapshot.tree), file: selection)
             // pull 등으로 열려 있던 문서가 사라졌으면 홈으로 돌아간다.
             if let current = selection, !isEditing, !FileManager.default.fileExists(atPath: current.path) {
@@ -124,7 +138,7 @@ final class Workspace {
             }
             #endif
             if selectHome || selection == nil {
-                selection = selection ?? homeDocument()
+                selection = selection ?? homeURL
             }
             reloadToken += 1
         }
@@ -134,31 +148,16 @@ final class Workspace {
         nodes.flatMap { node in node.isDirectory ? [node.url] + directories(in: node.children ?? []) : [] }
     }
 
-    /// 볼트 파일의 상대경로 목록 (렌더러에 넘겨 없는 위키링크를 표시)
-    var pagePaths: [String] {
-        guard let rootPath = rootURL?.path else { return [] }
-        return files.map { VaultScanner.relativePath(of: $0.url, rootPath: rootPath) }
-    }
-
-    /// 홈 문서 (index.md, wiki/index.md 등)
-    var homeURL: URL? { homeDocument() }
-
-    /// 변경 기록 문서 (log.md 또는 wiki/log.md)
-    var logURL: URL? {
-        guard let rootPath = rootURL?.path else { return nil }
-        return files.first { ["log.md", "wiki/log.md"].contains(VaultScanner.relativePath(of: $0.url, rootPath: rootPath).lowercased()) }?.url
-    }
-
-    private func homeDocument() -> URL? {
-        guard let rootPath = rootURL?.path else { return nil }
-        for candidate in Self.homeCandidates {
-            if let match = files.first(where: {
-                VaultScanner.relativePath(of: $0.url, rootPath: rootPath).lowercased() == candidate
-            }) {
-                return match.url
-            }
+    /// 홈·변경 기록 문서를 찾는다. 문서를 열 때마다 사이드바가 읽으므로 계산은 스캔 때 한 번만 한다.
+    private static func specialDocuments(files: [FileNode], paths: [String]) -> (home: URL?, log: URL?) {
+        let lowered = paths.map { $0.lowercased() }
+        var home: URL?
+        for candidate in homeCandidates {
+            if let index = lowered.firstIndex(of: candidate) { home = files[index].url; break }
         }
-        return files.first(where: { $0.kind == .markdown })?.url
+        home = home ?? files.first(where: { $0.kind == .markdown })?.url
+        let log = lowered.firstIndex { $0 == "log.md" || $0 == "wiki/log.md" }.map { files[$0].url }
+        return (home, log)
     }
 
     // MARK: - 탐색
@@ -183,6 +182,10 @@ final class Workspace {
     }
 
     func navigate(to url: URL, fragment: String? = nil) {
+        #if DEBUG
+        PerfTrace.begin(relativePath(of: url))
+        defer { PerfTrace.mark("navigate done") }
+        #endif
         defer { scheduleUntouchedCheck() }
         if url == selection {
             self.fragment = fragment
@@ -230,6 +233,22 @@ final class Workspace {
     func reload() {
         rescan()
     }
+
+    #if DEBUG
+    /// 개발용 벤치마크: `-LeafBench "a.md|b.md|..."`면 문서 로드가 끝날 때마다 다음 문서로 넘어간다.
+    @ObservationIgnored private var benchQueue: [String]?
+    func benchNext() {
+        if benchQueue == nil {
+            benchQueue = UserDefaults.standard.string(forKey: "LeafBench")?.split(separator: "|").map(String.init) ?? []
+        }
+        guard let next = benchQueue?.first else { return }
+        benchQueue?.removeFirst()
+        Task {
+            try? await Task.sleep(for: .milliseconds(700))
+            if let url = fileURL(forVaultPath: next) { navigate(to: url) }
+        }
+    }
+    #endif
 
     // MARK: - 편집
 

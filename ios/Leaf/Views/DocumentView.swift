@@ -6,6 +6,9 @@ struct DocumentView: View {
     let fileURL: URL
 
     var body: some View {
+        #if DEBUG
+        let _ = PerfTrace.mark("DocumentView.body")
+        #endif
         content
             .navigationTitle(fileURL.deletingPathExtension().lastPathComponent)
             #if os(iOS)
