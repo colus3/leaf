@@ -114,13 +114,15 @@ fn write_text(state: State<VaultState>, path: String, content: String) -> Res<()
     with_vault(&state, |v| v.write_text(&path, &content))
 }
 
+// search·backlinks 는 볼트의 문서를 모두 읽는다. 동기 command 는 메인 스레드에서 돌아
+// 그동안 창과 leaf:// 응답(문서 로드)이 멈추므로 async 로 둬서 백그라운드 스레드에서 돌린다.
 #[tauri::command]
-fn search(state: State<VaultState>, query: String, limit: usize) -> Res<Vec<SearchHit>> {
+async fn search(state: State<'_, VaultState>, query: String, limit: usize) -> Res<Vec<SearchHit>> {
     with_vault(&state, |v| Ok(v.search(&query, limit)))
 }
 
 #[tauri::command]
-fn backlinks(state: State<VaultState>, path: String) -> Res<Vec<Backlink>> {
+async fn backlinks(state: State<'_, VaultState>, path: String) -> Res<Vec<Backlink>> {
     with_vault(&state, |v| Ok(v.backlinks(&path)))
 }
 
@@ -131,7 +133,8 @@ fn outgoing_links(state: State<VaultState>, path: String) -> Res<Vec<WikiLink>> 
 
 // ---------------------------------------------------------------- PAT (OS 키체인, 호스트별)
 
-const KEYRING_SERVICE: &str = "app.leaf.desktop";
+// tauri.conf.json의 identifier와 같게 유지한다 (키체인 항목 이름).
+const KEYRING_SERVICE: &str = "com.donghwan.leaf.desktop";
 
 fn keyring_entry(host: &str) -> Res<keyring::Entry> {
     // 호스트(github.com 등)마다 토큰 하나. 계정 이름이 곧 호스트다.

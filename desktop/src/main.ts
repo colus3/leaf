@@ -218,8 +218,23 @@ async function show(path: string, hash: string, bust = false) {
   expandTo(path);
   renderTree();
   updateToolbar();
-  void loadBacklinks(path);
+  // 백링크는 볼트의 모든 문서를 읽으므로(볼트 잠금을 쥔다) 문서가 먼저 뜬 뒤에 구한다.
+  // 동시에 돌면 leaf:// 문서 응답이 잠금을 기다려 화면 전환이 늦어진다.
+  el.bl.hidden = true;
+  backlinksFor = path;
+  clearTimeout(backlinksTimer);
+  backlinksTimer = window.setTimeout(startBacklinks, 1000); // load 이벤트가 안 오는 경우 대비
 }
+
+let backlinksFor: string | null = null;
+let backlinksTimer = 0;
+function startBacklinks() {
+  clearTimeout(backlinksTimer);
+  const path = backlinksFor;
+  backlinksFor = null;
+  if (path && state.current?.path === path) void loadBacklinks(path);
+}
+el.viewer.addEventListener("load", startBacklinks);
 
 function findNode(nodes: FileNode[], path: string): FileNode | undefined {
   for (const n of nodes) {

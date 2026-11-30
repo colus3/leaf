@@ -1,0 +1,123 @@
+# macOS(Apple Silicon) Release: v* 태그를 push 하면 빌드해서 GitHub Release 를 만든다.
+# 빌드는 로컬과 같은 scripts/release-macos.sh 를 쓴다.
+# 수동 실행(workflow_dispatch)은 태그를 받아 Release 를 만들거나, 태그 없이 빌드 산출물(artifact)만 남긴다.
+name: release-macos
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release 태그 (예: v0.1.0). 비우면 빌드만 하고 Release 는 만들지 않는다"
+        required: false
+        default: ""
+      draft:
+        description: "초안(draft) Release 로 만들기"
+        type: boolean
+        default: true
+
+permissions:
+  contents: write # Release 생성·파일 첨부
+
+concurrency:
+  group: release-macos-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: macos-15 # Apple Silicon(arm64) 러너
+    timeout-minutes: 60
+    env:
+      RELEASE_TAG: ${{ github.event_name == 'push' && github.ref_name || inputs.tag }}
+      OUT_DIR: ${{ github.workspace }}/target/release-macos
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: desktop/package-lock.json
+
+      - name: Rust 설치
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+          rustup target add aarch64-apple-darwin
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: release-macos-aarch64
+
+      - name: 빌드 (dmg + CLI)
+        run: ./scripts/release-macos.sh
+        # 서명·공증을 붙일 때 여기에 env 로 APPLE_CERTIFICATE, APPLE_CERTIFICATE_PASSWORD,
+        # APPLE_SIGNING_IDENTITY, APPLE_ID, APPLE_PASSWORD, APPLE_TEAM_ID (secrets) 를 넘긴다.
+
+      - name: 산출물 보관
+        uses: actions/upload-artifact@v4
+        with:
+          name: leaf-macos-apple-silicon
+          path: ${{ env.OUT_DIR }}/*
+          if-no-files-found: error
+
+      - name: Release 본문 작성
+        if: env.RELEASE_TAG != ''
+        run: |
+          VERSION="${RELEASE_TAG#v}"
+          cat > "$RUNNER_TEMP/notes.md" <<NOTES
+          ## Leaf ${VERSION} — macOS (Apple Silicon)
+
+          | 파일 | 내용 |
+          |---|---|
+          | \`Leaf_${VERSION}_apple-silicon.dmg\` | 데스크톱 앱 (macOS 11 이상, M1/M2/M3/M4 Mac) |
+          | \`leaf-${VERSION}-apple-silicon.tar.gz\` | CLI \`leaf\` (\`leaf mcp\` 포함) |
+
+          Intel Mac·Windows·Linux 빌드는 아직 없습니다.
+
+          ### 앱 설치
+          이 빌드는 **Apple 서명·공증이 되어 있지 않습니다.** 처음 열 때 macOS 가 막으면:
+
+          1. dmg 를 열고 \`Leaf.app\` 을 \`응용 프로그램\` 폴더로 끌어 놓습니다.
+          2. Leaf 를 한 번 실행합니다 ("Apple은 'Leaf'에 악성 코드가 없음을 확인할 수 없습니다" 경고 → 완료).
+          3. **시스템 설정 → 개인정보 보호 및 보안** 맨 아래의 "Leaf 이(가) 차단되었습니다" 옆 **그래도 열기**를 누르고 암호를 입력합니다.
+          4. 다시 실행해서 **열기**를 누릅니다. 이후로는 그냥 열립니다.
+
+          터미널이 편하면: \`xattr -dr com.apple.quarantine /Applications/Leaf.app\`
+
+          ### CLI 설치
+          \`\`\`sh
+          tar xzf leaf-${VERSION}-apple-silicon.tar.gz
+          cd leaf-${VERSION}-apple-silicon
+          xattr -d com.apple.quarantine leaf   # 서명 안 된 바이너리 허용
+          mv leaf /usr/local/bin/              # 또는 PATH 에 있는 다른 폴더
+          leaf -C ~/wiki ls
+          claude mcp add leaf -- /usr/local/bin/leaf -C ~/wiki mcp   # Claude Code 에 MCP 서버로 등록
+          \`\`\`
+          자세한 사용법은 tar.gz 안의 README.txt 를 보세요.
+
+          ### SHA-256
+          \`\`\`
+          $(cat "$OUT_DIR/SHA256SUMS.txt")
+          \`\`\`
+          NOTES
+
+      - name: GitHub Release 생성
+        if: env.RELEASE_TAG != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DRAFT: ${{ github.event_name == 'workflow_dispatch' && inputs.draft }}
+        run: |
+          VERSION="${RELEASE_TAG#v}"
+          extra=()
+          if [[ "$DRAFT" == "true" ]]; then extra+=(--draft); fi
+          # 수동 실행에서 태그가 아직 없으면 현재 커밋에 태그를 만든다 (--target).
+          gh release create "$RELEASE_TAG" \
+            --title "Leaf ${VERSION}" \
+            --notes-file "$RUNNER_TEMP/notes.md" \
+            --target "$GITHUB_SHA" \
+            "${extra[@]}" \
+            "$OUT_DIR/Leaf_${VERSION}_apple-silicon.dmg" \
+            "$OUT_DIR/leaf-${VERSION}-apple-silicon.tar.gz" \
+            "$OUT_DIR/SHA256SUMS.txt"
