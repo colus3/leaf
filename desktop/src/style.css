@@ -158,3 +158,35 @@ body.resizing #viewer { pointer-events: none; }
 .auto-settings summary { cursor: pointer; color: var(--leaf-muted); margin-bottom: 6px; }
 .dialog label.check { flex-direction: row; align-items: center; gap: 8px; color: var(--leaf-fg); }
 .dialog label.check select { margin-left: auto; }
+
+/* git 서비스 연결 (연결된 서비스, 서비스 연결, clone 저장소 목록) */
+.dialog.wide { width: 520px; }
+.dialog .stack, .stack { display: flex; flex-direction: column; gap: 8px; }
+select {
+  font: inherit; color: inherit; background: var(--leaf-bg);
+  border: 1px solid var(--leaf-border); border-radius: var(--leaf-radius-md); padding: 3px 6px; max-width: 100%;
+}
+.row-buttons { display: flex; gap: var(--leaf-space-sm); align-items: center; flex-wrap: wrap; }
+.conn-list { display: flex; flex-direction: column; gap: 6px; max-height: 300px; overflow: auto; }
+.conn { display: flex; align-items: center; gap: 10px; }
+.conn img, .conn .avatar { width: 28px; height: 28px; border-radius: 50%; flex: none; }
+.conn .avatar { background: var(--leaf-accent-soft); color: var(--leaf-accent); display: flex; align-items: center; justify-content: center; font-weight: 600; }
+.conn-text { flex: 1; min-width: 0; }
+.conn-text .t { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.conn-text .s { color: var(--leaf-muted); font-size: var(--leaf-font-size-small); }
+.badge { font-size: var(--leaf-font-size-small); font-weight: 400; color: var(--leaf-muted); border: 1px solid var(--leaf-border); border-radius: var(--leaf-radius-sm); padding: 0 5px; }
+.badge.err { color: var(--leaf-red); border-color: var(--leaf-red); }
+.svc-list { display: grid; grid-template-columns: 1fr 1fr; gap: var(--leaf-space-sm); }
+.svc { display: flex; flex-direction: column; align-items: flex-start; gap: 2px; padding: 10px 12px; text-align: left; }
+.device { display: flex; flex-direction: column; align-items: center; gap: 10px; text-align: center; }
+.device-code {
+  font: 600 28px / 1.2 var(--leaf-font-family-mono); letter-spacing: .12em; padding: 8px 16px;
+  border: 1px dashed var(--leaf-border); border-radius: var(--leaf-radius-lg); -webkit-user-select: all; user-select: all;
+}
+.repo-list { max-height: 220px; overflow: auto; border: 1px solid var(--leaf-border); border-radius: var(--leaf-radius-md); padding: 4px; }
+.repo { padding: 5px 8px; border-radius: var(--leaf-radius-sm); cursor: default; }
+.repo:hover { background: var(--leaf-hover); }
+.repo.sel { background: var(--leaf-accent-soft); }
+.repo .t { font-weight: 600; }
+.repo .s { color: var(--leaf-muted); font-size: var(--leaf-font-size-small); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.repo .s:empty { display: none; }

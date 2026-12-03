@@ -1,12 +1,14 @@
 //! Leaf 데스크톱 앱: Tauri command와 leaf:// 스킴 등록.
-//! 비즈니스 로직은 `leaf-core`를 호출하고, 여기서는 연결과 PAT 보관(OS 키체인)만 한다.
+//! 비즈니스 로직은 `leaf-core`를 호출하고, 여기서는 연결과 git 서비스 연결 보관(설정 파일 + OS 키체인, connect.rs)만 한다.
 
+mod connect;
 mod scheme;
 mod vault;
 mod watch;
 
-use leaf_core::{git, Backlink, Credentials, FileNode, GitStatus, LeafError, PullOutcome, SearchHit, WikiLink};
-use tauri::{async_runtime::spawn_blocking, State};
+use connect::ConnState;
+use leaf_core::{git, Backlink, Credentials, FileNode, GitStatus, LeafError, PullOutcome, RemoteRepo, SearchHit, ServiceKind, WikiLink};
+use tauri::{async_runtime::spawn_blocking, AppHandle, Manager, State};
 use vault::{VaultInfo, VaultState};
 use watch::WatchState;
 
@@ -131,46 +133,99 @@ fn outgoing_links(state: State<VaultState>, path: String) -> Res<Vec<WikiLink>> 
     with_vault(&state, |v| v.outgoing_links(&path))
 }
 
-// ---------------------------------------------------------------- PAT (OS 키체인, 호스트별)
+// ---------------------------------------------------------------- git 서비스 연결 (connect.rs)
 
-// tauri.conf.json의 identifier와 같게 유지한다 (키체인 항목 이름).
-const KEYRING_SERVICE: &str = "com.donghwan.leaf.desktop";
-
-fn keyring_entry(host: &str) -> Res<keyring::Entry> {
-    // 호스트(github.com 등)마다 토큰 하나. 계정 이름이 곧 호스트다.
-    let account = if host.is_empty() { "git-pat" } else { host };
-    keyring::Entry::new(KEYRING_SERVICE, account)
-        .map_err(|e| LeafError::new(leaf_core::ErrorKind::Auth, format!("키체인 오류: {e}")))
+#[tauri::command]
+fn conn_services() -> Vec<connect::ServiceInfo> {
+    connect::services()
 }
 
 #[tauri::command]
-fn git_save_token(host: String, token: String) -> Res<()> {
-    let entry = keyring_entry(&host)?;
-    if token.is_empty() {
-        let _ = entry.delete_credential();
-        return Ok(());
-    }
-    entry
-        .set_password(&token)
-        .map_err(|e| LeafError::new(leaf_core::ErrorKind::Auth, format!("키체인 저장 실패: {e}")))
+fn conn_list(conns: State<ConnState>) -> Vec<connect::ConnView> {
+    conns.list().iter().map(|c| conns.view(c)).collect()
 }
 
+/// "토큰으로 연결". GitHub/GitLab 은 API 로 토큰을 확인하므로 백그라운드에서.
 #[tauri::command]
-fn git_has_token(host: String) -> bool {
-    keyring_entry(&host).ok().and_then(|e| e.get_password().ok()).is_some()
-}
-
-fn credentials(host: &str, username: &str) -> Option<Credentials> {
-    let token = keyring_entry(host).ok()?.get_password().ok()?;
-    Some(Credentials {
-        username: if username.is_empty() { "git".into() } else { username.into() },
-        token,
+async fn conn_token(app: AppHandle, service: ServiceKind, host: Option<String>, token: String, username: Option<String>) -> Res<connect::ConnView> {
+    blocking(move || {
+        let s = app.state::<ConnState>();
+        let c = s.connect_token(service, host.as_deref(), &token, username.as_deref())?;
+        Ok(s.view(&c))
     })
+    .await
 }
 
-/// 열린 볼트 origin의 호스트 (pull/push가 어느 토큰을 쓸지 정한다).
-fn remote_host(root: &std::path::Path) -> String {
-    git::remote_url(root).map(|u| git::provider_for_url(&u).host).unwrap_or_default()
+/// 브라우저 승인 시작: 코드를 받아 돌려준다. 이어서 `conn_device_wait` 를 부른다.
+#[tauri::command]
+async fn conn_device_start(app: AppHandle, service: ServiceKind, host: Option<String>) -> Res<connect::DeviceStart> {
+    blocking(move || app.state::<ConnState>().device_start(service, host.as_deref())).await
+}
+
+/// 승인될 때까지 백그라운드에서 폴링한다. `conn_device_cancel` 로 취소하면 `denied`.
+#[tauri::command]
+async fn conn_device_wait(app: AppHandle, flow_id: String) -> Res<connect::ConnView> {
+    blocking(move || {
+        let s = app.state::<ConnState>();
+        let c = s.device_wait(&flow_id)?;
+        Ok(s.view(&c))
+    })
+    .await
+}
+
+#[tauri::command]
+fn conn_device_cancel(conns: State<ConnState>, flow_id: String) {
+    conns.device_cancel(&flow_id)
+}
+
+/// 연결 해제 (로컬에서 지움). 서비스 쪽 승인 취소 화면 주소를 돌려준다.
+#[tauri::command]
+fn conn_remove(conns: State<ConnState>, id: String) -> Res<Option<String>> {
+    conns.remove(&id)
+}
+
+#[tauri::command]
+async fn conn_repos(app: AppHandle, id: String) -> Res<Vec<RemoteRepo>> {
+    blocking(move || app.state::<ConnState>().repositories(&id)).await
+}
+
+/// 열린 볼트의 원격에 쓸 연결 (저장소에 기억한 연결 우선, 네트워크 없음)
+#[tauri::command]
+fn conn_for_vault(state: State<VaultState>, conns: State<ConnState>) -> Res<Option<connect::ConnView>> {
+    let root = root_of(&state)?;
+    Ok(conns.for_repo(&root).map(|c| conns.view(&c)))
+}
+
+/// 열린 볼트에 쓸 연결을 기억한다 (`.git/config` 의 `leaf.connection`). None 이면 지움.
+#[tauri::command]
+fn conn_set_vault(state: State<VaultState>, id: Option<String>) -> Res<()> {
+    git::set_repo_connection(root_of(&state)?, id.as_deref())
+}
+
+/// 주소에 맞는 연결 (clone 대화상자 표시용)
+#[tauri::command]
+fn conn_for_url(conns: State<ConnState>, url: String) -> Option<connect::ConnView> {
+    conns.for_url(&url).map(|c| conns.view(&c))
+}
+
+/// 예전 호스트 단위 PAT 를 토큰 연결로 옮긴다. hosts = [(호스트, 예전 사용자 이름)]. 옮긴 수.
+#[tauri::command]
+async fn conn_migrate_legacy(app: AppHandle, hosts: Vec<(String, String)>) -> Res<usize> {
+    blocking(move || Ok(app.state::<ConnState>().migrate_hosts(&hosts))).await
+}
+
+/// 열린 볼트의 원격에 쓸 자격 증명 (연결 → 예전 PAT → 없음)
+fn vault_credentials(conns: &ConnState, root: &std::path::Path, username: &str) -> Res<Option<Credentials>> {
+    let Some(url) = git::remote_url(root) else { return Ok(None) };
+    let preferred = git::repo_connection(root);
+    let (cred, id) = conns.credentials_for(&url, preferred.as_deref(), username)?;
+    // 예전 PAT 를 옮겼으면 이 저장소에 기억해 둔다
+    if preferred.is_none() {
+        if let Some(id) = id {
+            let _ = git::set_repo_connection(root, Some(&id));
+        }
+    }
+    Ok(cred)
 }
 
 // ---------------------------------------------------------------- git
@@ -223,17 +278,30 @@ fn git_status(state: State<VaultState>) -> Res<GitStatus> {
     git::status(root_of(&state)?)
 }
 
+/// clone. `connection` 이 있으면 그 연결로, `anonymous` 면 자격 증명 없이, 아니면 주소에 맞는 연결(없으면 예전 PAT).
+/// 연결을 썼으면 새 저장소에 기억한다.
 #[tauri::command]
-async fn git_clone(url: String, dest: String, username: String) -> Res<()> {
-    let host = git::provider_for_url(&url).host;
-    blocking(move || git::clone(&url, &dest, credentials(&host, &username).as_ref())).await
+async fn git_clone(app: AppHandle, url: String, dest: String, connection: Option<String>, anonymous: bool, username: String) -> Res<()> {
+    blocking(move || {
+        let s = app.state::<ConnState>();
+        let (cred, id) = s.clone_credentials(&url, connection.as_deref(), anonymous, &username)?;
+        git::clone(&url, &dest, cred.as_ref())?;
+        if let Some(id) = id {
+            let _ = git::set_repo_connection(&dest, Some(&id));
+        }
+        Ok(())
+    })
+    .await
 }
 
 #[tauri::command]
-async fn git_pull(state: State<'_, VaultState>, username: String) -> Res<PullOutcome> {
+async fn git_pull(app: AppHandle, state: State<'_, VaultState>, username: String) -> Res<PullOutcome> {
     let root = root_of(&state)?;
-    let host = remote_host(&root);
-    let outcome = blocking(move || git::pull(&root, credentials(&host, &username).as_ref())).await?;
+    let outcome = blocking(move || {
+        let cred = vault_credentials(&app.state::<ConnState>(), &root, &username)?;
+        git::pull(&root, cred.as_ref())
+    })
+    .await?;
     with_vault(&state, |v| v.refresh())?;
     Ok(outcome)
 }
@@ -241,19 +309,20 @@ async fn git_pull(state: State<'_, VaultState>, username: String) -> Res<PullOut
 /// 자동 동기화: commit -> pull -> push (core::git::sync). 작성자가 비면 core 기본값.
 #[tauri::command]
 async fn git_sync(
+    app: AppHandle,
     state: State<'_, VaultState>,
     username: String,
     author_name: String,
     author_email: String,
 ) -> Res<git::SyncOutcome> {
     let root = root_of(&state)?;
-    let host = remote_host(&root);
     let outcome = blocking(move || {
+        let cred = vault_credentials(&app.state::<ConnState>(), &root, &username)?;
         let author = (!author_name.trim().is_empty() && !author_email.trim().is_empty())
             .then(|| (author_name.trim().to_string(), author_email.trim().to_string()));
         git::sync(
             &root,
-            credentials(&host, &username).as_ref(),
+            cred.as_ref(),
             author.as_ref().map(|(n, e)| (n.as_str(), e.as_str())),
             None,
         )
@@ -272,10 +341,13 @@ fn git_commit(state: State<VaultState>, message: String, author_name: String, au
 }
 
 #[tauri::command]
-async fn git_push(state: State<'_, VaultState>, username: String) -> Res<()> {
+async fn git_push(app: AppHandle, state: State<'_, VaultState>, username: String) -> Res<()> {
     let root = root_of(&state)?;
-    let host = remote_host(&root);
-    blocking(move || git::push(&root, credentials(&host, &username).as_ref())).await
+    blocking(move || {
+        let cred = vault_credentials(&app.state::<ConnState>(), &root, &username)?;
+        git::push(&root, cred.as_ref())
+    })
+    .await
 }
 
 #[tauri::command]
@@ -290,11 +362,20 @@ pub fn run() {
         .plugin(tauri_plugin_opener::init())
         .manage(VaultState::default())
         .manage(WatchState::default())
+        .manage(ConnState::default())
+        .setup(|app| {
+            // 연결 목록(비밀 아님)은 앱 설정 폴더에. 토큰은 키체인 (connect.rs).
+            let dir = app.path().app_config_dir()?;
+            app.state::<ConnState>().load(dir.join("connections.json"));
+            Ok(())
+        })
         .register_uri_scheme_protocol("leaf", |ctx, req| scheme::handle(ctx, req))
         .invoke_handler(tauri::generate_handler![
             initial_vault, open_vault, create_text, delete_file, vault_titles, refresh_vault, vault_tree, home_path, resolve_wikilink, resolve_relative_link, doc_title, read_text, write_text,
             search, backlinks, outgoing_links,
-            git_sync, git_save_token, git_has_token, git_provider, git_remote, git_convert_to_https, git_status, git_clone, git_pull, git_commit, git_push, git_discard,
+            git_sync, git_provider,
+            conn_services, conn_list, conn_token, conn_device_start, conn_device_wait, conn_device_cancel, conn_remove, conn_repos, conn_for_vault, conn_set_vault, conn_for_url, conn_migrate_legacy,
+            git_remote, git_convert_to_https, git_status, git_clone, git_pull, git_commit, git_push, git_discard,
         ])
         .run(tauri::generate_context!())
         .expect("Leaf 실행 중 오류");
