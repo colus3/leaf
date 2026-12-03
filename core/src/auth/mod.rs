@@ -22,9 +22,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 /// GitHub App client_id (등록 후 리더가 채운다). 빈 값이면 미설정. 환경변수 `LEAF_GITHUB_CLIENT_ID` 가 우선한다.
-pub const GITHUB_CLIENT_ID: &str = "";
+pub const GITHUB_CLIENT_ID: &str = "Iv23lixdBWwkT4eQKOYM";
 /// GitHub App 의 slug (`https://github.com/apps/<slug>`). 설치 안내 링크에 쓴다. 환경변수 `LEAF_GITHUB_APP_SLUG` 가 우선한다.
-pub const GITHUB_APP_SLUG: &str = "";
+pub const GITHUB_APP_SLUG: &str = "leaf-wiki";
 /// gitlab.com 에 등록한 OAuth 애플리케이션(비공개 아님, confidential=false)의 Application ID. 환경변수 `LEAF_GITLAB_CLIENT_ID` 가 우선한다.
 pub const GITLAB_CLIENT_ID: &str = "";
 
