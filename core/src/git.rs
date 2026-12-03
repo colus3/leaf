@@ -427,3 +427,27 @@ fn ahead_of_fetched(repo: &Repository) -> Result<u32> {
     let theirs = repo.find_reference("FETCH_HEAD")?.peel_to_commit()?.id();
     Ok(repo.graph_ahead_behind(head, theirs)?.0 as u32)
 }
+
+/// 저장소에 기억한 연결 id (`.git/config` 의 `leaf.connection`). 없거나 저장소가 아니면 None.
+/// 같은 호스트에 계정이 여럿일 때 `auth::connection_for_url` 의 `preferred` 로 넘긴다.
+/// 앱이 자기 설정에 따로 기억해도 된다. 이 값은 저장소와 함께 다니므로 desktop·CLI 가 같은 저장소를 열면 공유된다.
+pub fn repo_connection(dir: impl AsRef<Path>) -> Option<String> {
+    isolate_config();
+    let repo = Repository::open(dir).ok()?;
+    let cfg = repo.config().ok()?;
+    cfg.get_string("leaf.connection").ok().filter(|s| !s.is_empty())
+}
+
+/// 저장소에 쓸 연결 id 를 기억한다 (None 이면 지움). 저장소 로컬 `.git/config` 에만 쓴다.
+pub fn set_repo_connection(dir: impl AsRef<Path>, connection_id: Option<&str>) -> Result<()> {
+    isolate_config();
+    let repo = Repository::open(dir)?;
+    let mut cfg = repo.config()?.open_level(git2::ConfigLevel::Local)?;
+    match connection_id {
+        Some(id) => cfg.set_str("leaf.connection", id)?,
+        None => {
+            let _ = cfg.remove("leaf.connection"); // 없으면 에러라서 무시
+        }
+    }
+    Ok(())
+}

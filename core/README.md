@@ -122,3 +122,108 @@ Rust 핵심 라이브러리 `leaf-core` (볼트 스캔, 위키링크, 검색, gi
 - 오류 구분: 없는 도구·없는 메서드·잘못된 params 모양·initialize 전 호출은 JSON-RPC error(-32602/-32601/-32600), 도구 실행 실패(없는 문서, 잘못된 인자 값, 볼트 밖 경로)는 `isError: true` 결과 — LLM 이 보고 고칠 수 있게.
 - 보안: 문서는 스캔 인덱스(숨김 항목 제외)에서만 찾고, `..`·드라이브 문자·UNC 는 거부, 읽기 직전 canonicalize 해서 볼트 루트 안인지 확인한다(심볼릭 링크 탈출 차단).
 - batch(JSON 배열)는 2025-06-18 사양에서 빠졌지만 옛 클라이언트를 위해 각각 처리해 배열로 답한다.
+
+## git 서비스 연결 (`auth` 모듈) — 2026-12-04
+
+설정에서 GitHub/GitLab 계정을 **연결**하고(브라우저 승인 또는 토큰), 그 계정의 저장소 목록에서 골라 clone 하는 기능.
+앱의 "로그인"이 아니다: **연결이 하나도 없어도** 로컬 볼트 열기, 공개 저장소 clone, `Credentials` 직접 전달은 전과 똑같이 된다.
+서버 없음: client secret 없이 되는 OAuth Device Authorization Grant(RFC 8628)만 쓴다.
+
+### 타입 (모두 serde 직렬화, UniFFI 로 옮기기 쉬운 String/Option/enum/struct)
+
+| 타입 | 내용 | 저장 위치 (앱 몫) |
+|---|---|---|
+| `ServiceKind` | `github` · `gitlab` · `bitbucket` · `other`(사내 git) | |
+| `AuthMethod` | `oauth`(브라우저 승인) · `token`("토큰으로 연결") | |
+| `Connection` | `id`, `service`, `host`, `login`, `display_name`, `avatar_url`, `method`, `git_username`, `client_id` | 일반 설정 (비밀 아님) |
+| `TokenSet` | `access_token`, `refresh_token?`, `expires_at?`, `refresh_token_expires_at?` (unix 초) | **Keychain 등 보안 저장소**에 JSON 그대로 |
+| `DeviceCode` | `user_code`, `verification_uri(_complete)`, `device_code`, `expires_at`, `interval` ... | 메모리 (진행 중에만) |
+| `DevicePoll` | `pending` · `slow_down{interval}` · `authorized{tokens}` | |
+| `RemoteRepo` | `full_name`, `owner`, `name`, `description`, `private`, `clone_url`, `default_branch`, `updated_at` | |
+| `ConnectResult` | `connection` + `tokens` | |
+
+- 연결 id = `<소문자 host>/<소문자 login>` (`connection_id`). 같은 계정을 다시 연결하면 같은 id 라 덮어쓴다. 같은 호스트에 계정 여러 개 가능.
+- core 는 아무것도 저장하지 않는다. 토큰이 갱신되면 함수가 새 `TokenSet` 을 돌려주므로 호출자가 다시 저장한다.
+
+### 함수 (`leaf_core::auth`, 모두 동기·블로킹 — 앱은 백그라운드 스레드에서)
+
+| 함수 | 설명 |
+|---|---|
+| `start_device_flow(http, service, host?, client_id?) -> DeviceCode` | 승인 코드 발급. host 기본 = 서비스 기본 호스트, client_id 기본 = `default_client_id` |
+| `poll_device_flow(http, &code) -> DevicePoll` | 한 번 묻기. 앱은 `interval` 초마다 부르고 `slow_down` 이면 간격을 바꾼다 |
+| `wait_device_flow(http, &code, sleep) -> TokenSet` | 위 루프 (CLI 용). `sleep(초)` 가 false 를 돌려주면 취소(`denied`) |
+| `complete_device_flow(http, &code, tokens) -> ConnectResult` | `/user` 를 읽어 `Connection` 완성 |
+| `connect_with_token(http, service, host?, token, username?) -> ConnectResult` | "토큰으로 연결". GitHub/GitLab 은 API 로 확인, Bitbucket/Other 는 네트워크 없이 |
+| `refresh_if_needed(http, &conn, &tokens, now) -> Option<TokenSet>` | 만료 60초 전부터 갱신. `Some` 이면 저장. 못 하면 `reconnect_required` |
+| `list_repositories(http, &conn, &tokens) -> Vec<RemoteRepo>` | full_name 순, 중복 제거 |
+| `credentials(&conn, &tokens) -> Credentials` | `git::clone/pull/push/sync` 에 그대로 |
+| `clone_url(&conn, "owner/name" 또는 URL) -> String` | https clone 주소 |
+| `connection_for_url(url, &conns, preferred?) -> Option<&Connection>` | 원격 URL 에 쓸 연결 (아래 규칙) |
+| `git::repo_connection(dir)`, `git::set_repo_connection(dir, id?)` | 저장소에 고른 연결 id 기억 (`.git/config` 의 `leaf.connection`) |
+| `default_client_id`, `supports_oauth`, `supports_repo_list`, `app_install_url`, `revoke_url`, `token_create_url`, `now_unix` | UI 안내용 |
+
+HTTP 는 `auth::http::HttpClient` 트레이트(`send(&HttpRequest) -> HttpResponse`, 4xx 도 응답으로)로 주입한다. 기본 구현은 `DefaultHttp`(기능 `http`, 기본 켜짐).
+
+### 저장소별 연결 고르기 (`connection_for_url`, 앱·CLI 공통)
+
+1. 원격 URL 의 host 와 같은 연결만 후보. 후보가 없으면 None → **자격 증명 없이 진행**(공개 저장소는 그대로 된다).
+2. `preferred`(저장소에 기억한 연결 id)가 후보에 있으면 그것.
+3. URL owner(첫 세그먼트)가 계정 login 과 같은 연결 (대소문자 무시).
+4. URL 의 사용자명(`https://alice@host/...`)이 login 과 같은 연결.
+5. 후보 중 첫 번째 (목록 순서는 앱이 정함).
+
+같은 호스트에 계정이 여럿이면 저장소를 등록할 때 고른 연결 id 를 `git::set_repo_connection` 으로 기억해 두고(또는 앱 설정에), 이후 `preferred` 로 넘긴다.
+
+### 에러 (`ErrorKind` 추가분)
+
+| kind | 뜻 | 앱 안내 |
+|---|---|---|
+| `not_configured` | client_id 없음, 앱에서 Device Flow 꺼짐, client_id 틀림 | "토큰으로 연결" 제안 |
+| `unsupported` | 그 서비스에서 안 되는 기능 (Bitbucket 브라우저 승인, Other 저장소 목록) | 토큰 연결 / URL 로 추가 |
+| `expired` | 승인 코드 만료 (보통 15분) | 다시 시작 |
+| `denied` | 사용자가 거부 또는 취소 | |
+| `reconnect_required` | 저장된 OAuth 토큰이 만료·취소되어 갱신 불가, OAuth 연결의 API 401 | "다시 연결" |
+
+토큰 연결의 401 은 기존 `auth`(토큰 재입력). 연결 실패·5xx 는 `network`.
+
+### 호스트별 규칙
+
+**GitHub** (GitHub App, client_id 만):
+- Device Flow: `POST https://github.com/login/device/code`(client_id) → `POST https://github.com/login/oauth/access_token`(client_id, device_code, grant_type). GitHub App 은 scope 가 없다(권한은 앱 설정).
+- 폴링 오류: `authorization_pending`, `slow_down`(새 interval 포함), `expired_token`(문서 본문엔 `token_expired` 로도 적혀 둘 다 처리), `access_denied`, `device_flow_disabled`, `incorrect_client_credentials`.
+- 토큰 만료: 앱 설정에서 "User-to-server token expiration" 을 **끄는 것을 전제**. 켜져 있어도 깨지지 않는다: 8시간 만료 + 6개월 refresh token 이 오고, Device Flow 로 받은 토큰은 **refresh 에 client_secret 이 필요 없다**(문서: "Required unless the user access token was generated using the device flow") → `refresh_if_needed` 가 갱신.
+- 저장소 목록: GitHub App 사용자 토큰(`ghu_`)은 `GET /user/installations` → `GET /user/installations/{id}/repositories` (사용자 권한 ∩ 앱 설치 범위). **앱이 설치된 저장소만 보인다** → 목록이 비면 `app_install_url()`(`https://github.com/apps/<slug>/installations/new`)로 설치·저장소 추가를 안내. PAT 등 다른 토큰은 `GET /user/repos`. 페이지는 `Link: rel="next"` 를 따른다(100개씩, 최대 50쪽).
+- API 기본 주소: github.com 은 `https://api.github.com`, 그 밖(GHES)은 `https://<host>/api/v3`.
+- git 사용자명: 계정 login (토큰이 비밀번호 자리면 GitHub 는 사용자명을 보지 않는다).
+- 연결 해제: secret 없이는 토큰 폐기 API 를 못 부르므로 로컬에서 지우고 `revoke_url`(`/settings/apps/authorizations`)을 안내.
+
+**GitLab** (gitlab.com + self-managed):
+- Device Flow: `POST https://<host>/oauth/authorize_device`(client_id, scope) → `POST https://<host>/oauth/token`. **GitLab 17.2 도입(기능 플래그), 17.3 기본 켜짐, 17.9 GA.** 그 전 서버는 "토큰으로 연결".
+- scope: `read_api read_repository write_repository`.
+- 애플리케이션은 **Confidential 체크 해제**(공개 클라이언트)로 등록. access token 2시간 + refresh token. refresh 는 `grant_type=refresh_token, refresh_token, client_id`(secret 없음, 공개 클라이언트 PKCE 예시와 같은 형태 — 실제 등록 후 확인 필요). 갱신하면 이전 refresh token 이 무효가 되므로 **새 TokenSet 을 즉시 저장**하고, 동시에 두 번 갱신하지 않게 한다.
+- self-managed 는 서버마다 앱을 따로 등록해야 해서 상수 client_id 를 쓰지 않는다: `LEAF_GITLAB_CLIENT_ID` 또는 `client_id` 인자. 등록이 어려우면 "토큰으로 연결".
+- 저장소 목록: `GET /api/v4/projects?membership=true&archived=false`. owner 는 그룹 경로 전체(`group/sub`).
+- git 사용자명: OAuth 토큰은 `oauth2`, PAT 는 login.
+
+**Bitbucket**: 지금은 "토큰으로 연결"만(API token, git 사용자명 기본 `x-bitbucket-api-token-auth`, `--user` 로 바꿀 수 있음). 저장소 목록 없음.
+Bitbucket Cloud OAuth 는 Device Flow 가 없고, authorization code·refresh 에 client secret 이 필요하다. 이유와 근거는 팀 보고 참고.
+
+**Other** (사내 git): 토큰 연결만, `host` 필수, 저장소 목록 없음 → URL 로 추가.
+
+### client_id
+
+`auth::GITHUB_CLIENT_ID`, `GITHUB_APP_SLUG`, `GITLAB_CLIENT_ID` 상수(지금은 빈 값 = 미설정). 환경변수 `LEAF_GITHUB_CLIENT_ID`, `LEAF_GITHUB_APP_SLUG`, `LEAF_GITLAB_CLIENT_ID` 가 우선한다.
+client_id 는 공개 값이라 소스·바이너리에 들어가도 된다(secret 은 쓰지 않는다).
+
+### HTTP 클라이언트 선택: `ureq` 3 + native-tls (`native-tls-no-default`, CA = OS 신뢰 저장소)
+
+- 블로킹이라 tokio 런타임이 필요 없다. 호출은 몇 번뿐이고 core API 가 동기라 맞다 (desktop 은 `spawn_blocking`/스레드에서).
+- TLS 를 libgit2 와 같은 스택으로 맞춘다: macOS Security.framework, Windows SChannel, Linux 는 이미 정적 포함된 OpenSSL(`openssl-sys` vendored 를 공유). 바이너리에 새 동적 의존이 생기지 않는다(`otool -L` 확인).
+- CA 를 OS 저장소에서 읽어 사내 CA 를 쓰는 self-managed GitLab·프록시 환경에서도 git 과 똑같이 동작한다 (rustls + webpki-roots 는 이 경우 실패).
+- reqwest 는 tokio·hyper 를 끌어와 무겁다. 확인: `cargo test -p leaf-core --test auth -- --ignored https_`.
+
+### 앱에서 쓰는 법
+
+- **desktop**: Tauri command 로 위 함수를 감싼다. 흐름: `start_device_flow` → 코드 표시 + `verification_uri` 열기 → 백그라운드에서 `poll_device_flow` 반복(취소 버튼) → `complete_device_flow` → `Connection` 은 앱 설정, `TokenSet` 은 OS 보안 저장소(`keyring` 크레이트 등). git 작업 전에는 `connection_for_url(remote, conns, repo_connection(dir))` → `refresh_if_needed`(Some 이면 저장) → `credentials`. 저장소 추가 화면: `list_repositories` → 선택 → `git::clone(clone_url, dest, credentials)` → `set_repo_connection`.
+- **iOS**: 지금은 Swift 로 같은 규칙을 구현한다(엔드포인트·폴링 오류 처리·`connection_for_url` 순서·id 형식·`.git/config` 의 `leaf.connection` 키를 이 문서대로). 테스트 `core/tests/auth.rs` 의 응답 예시를 Swift 테스트에 그대로 쓰면 된다. 나중에 UniFFI 로 core 를 노출하면 `HttpClient` 를 콜백 인터페이스로 바꿔 URLSession 을 끼울 수 있다.
+- CLI 구현(`cli/src/connect.rs`, `cli/src/store.rs`)이 같은 흐름의 참고 예다.

@@ -1,0 +1,191 @@
+//! CLI 의 연결 저장소.
+//! - 연결 정보(비밀 아님)와 등록한 저장소: `<설정 폴더>/connections.json`
+//! - 토큰(`TokenSet` JSON): OS 보안 저장소 (macOS Keychain, Windows 자격 증명 관리자, Linux secret-service).
+//!   보안 저장소를 쓸 수 없으면(헤드리스 Linux 등) `<설정 폴더>/tokens.json` (권한 600) 에 둔다.
+//! - 설정 폴더: `LEAF_CONFIG_DIR`, 아니면 Windows `%APPDATA%\leaf`, 그 밖 `$XDG_CONFIG_HOME/leaf` 또는 `~/.config/leaf`.
+//! - `LEAF_TOKEN_STORE=file` 이면 보안 저장소를 쓰지 않고 파일만 쓴다 (테스트·CI).
+
+use leaf_core::{Connection, TokenSet};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+const KEYRING_SERVICE: &str = "leaf";
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+pub struct Store {
+    #[serde(default)]
+    pub connections: Vec<Connection>,
+    /// `leaf repo add` 로 등록한 로컬 저장소
+    #[serde(default)]
+    pub repos: Vec<RepoEntry>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RepoEntry {
+    /// 절대경로
+    pub path: String,
+    pub url: String,
+    /// 쓰는 연결 id (없으면 자격 증명 없이)
+    pub connection: Option<String>,
+}
+
+pub fn config_dir() -> PathBuf {
+    if let Some(d) = std::env::var_os("LEAF_CONFIG_DIR").filter(|d| !d.is_empty()) {
+        return PathBuf::from(d);
+    }
+    if cfg!(windows) {
+        if let Some(d) = std::env::var_os("APPDATA") {
+            return PathBuf::from(d).join("leaf");
+        }
+    }
+    if let Some(d) = std::env::var_os("XDG_CONFIG_HOME").filter(|d| !d.is_empty()) {
+        return PathBuf::from(d).join("leaf");
+    }
+    let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")).map(PathBuf::from).unwrap_or_else(|| PathBuf::from("."));
+    home.join(".config").join("leaf")
+}
+
+fn store_path() -> PathBuf {
+    config_dir().join("connections.json")
+}
+
+fn tokens_path() -> PathBuf {
+    config_dir().join("tokens.json")
+}
+
+impl Store {
+    /// 없으면 빈 저장소. 깨진 파일은 에러 (덮어쓰지 않도록).
+    pub fn load() -> Result<Self, String> {
+        let p = store_path();
+        match std::fs::read_to_string(&p) {
+            Ok(s) => serde_json::from_str(&s).map_err(|e| format!("{} 를 읽지 못함: {e}", p.display())),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
+            Err(e) => Err(format!("{} 를 읽지 못함: {e}", p.display())),
+        }
+    }
+
+    pub fn save(&self) -> Result<(), String> {
+        let s = serde_json::to_string_pretty(self).map_err(|e| e.to_string())?;
+        write_private(&store_path(), &s)
+    }
+
+    pub fn find(&self, id: &str) -> Option<&Connection> {
+        self.connections.iter().find(|c| c.id == id)
+    }
+
+    /// id, 또는 유일하게 맞는 login·host 로 연결을 찾는다
+    pub fn lookup(&self, key: &str) -> Result<&Connection, String> {
+        let key_l = key.to_lowercase();
+        if let Some(c) = self.find(&key_l) {
+            return Ok(c);
+        }
+        let hits: Vec<&Connection> = self.connections.iter().filter(|c| c.login.to_lowercase() == key_l || c.host == key_l || c.service.as_str() == key_l).collect();
+        match hits.as_slice() {
+            [c] => Ok(c),
+            [] => Err(format!("연결을 찾을 수 없음: {key} (leaf connections 로 확인)")),
+            _ => Err(format!("{key} 에 맞는 연결이 여럿: {}", hits.iter().map(|c| c.id.as_str()).collect::<Vec<_>>().join(", "))),
+        }
+    }
+
+    /// 같은 id 가 있으면 바꾸고 없으면 추가
+    pub fn upsert(&mut self, conn: Connection) {
+        match self.connections.iter_mut().find(|c| c.id == conn.id) {
+            Some(c) => *c = conn,
+            None => self.connections.push(conn),
+        }
+    }
+}
+
+/// 파일을 소유자만 읽고 쓰게(600) 만든다. 폴더는 700.
+fn write_private(path: &Path, content: &str) -> Result<(), String> {
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| format!("{} 를 만들지 못함: {e}", dir.display()))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
+        }
+    }
+    let tmp = path.with_extension("tmp");
+    {
+        use std::io::Write;
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut f = opts.open(&tmp).map_err(|e| format!("{} 를 쓰지 못함: {e}", tmp.display()))?;
+        f.write_all(content.as_bytes()).map_err(|e| e.to_string())?;
+    }
+    std::fs::rename(&tmp, path).map_err(|e| format!("{} 를 쓰지 못함: {e}", path.display()))
+}
+
+// ---------------------------------------------------------------- 토큰
+
+fn file_only() -> bool {
+    std::env::var("LEAF_TOKEN_STORE").map(|v| v == "file").unwrap_or(false)
+}
+
+fn load_token_file() -> BTreeMap<String, TokenSet> {
+    std::fs::read_to_string(tokens_path()).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default()
+}
+
+fn save_token_file(map: &BTreeMap<String, TokenSet>) -> Result<(), String> {
+    if map.is_empty() {
+        let _ = std::fs::remove_file(tokens_path());
+        return Ok(());
+    }
+    write_private(&tokens_path(), &serde_json::to_string_pretty(map).map_err(|e| e.to_string())?)
+}
+
+fn keyring_entry(id: &str) -> Option<keyring::Entry> {
+    if file_only() {
+        return None;
+    }
+    keyring::Entry::new(KEYRING_SERVICE, id).ok()
+}
+
+/// 토큰 저장. 보안 저장소에 실패하면 파일로 대신하고 그 사실을 알린다.
+pub fn save_token(id: &str, tokens: &TokenSet) -> Result<(), String> {
+    let json = serde_json::to_string(tokens).map_err(|e| e.to_string())?;
+    if let Some(entry) = keyring_entry(id) {
+        match entry.set_password(&json) {
+            Ok(()) => {
+                // 예전에 파일에 저장된 값이 있으면 지운다
+                let mut map = load_token_file();
+                if map.remove(id).is_some() {
+                    save_token_file(&map)?;
+                }
+                return Ok(());
+            }
+            Err(e) => eprintln!("참고: OS 보안 저장소를 쓸 수 없어 {} (권한 600)에 저장함 ({e})", tokens_path().display()),
+        }
+    }
+    let mut map = load_token_file();
+    map.insert(id.to_string(), tokens.clone());
+    save_token_file(&map)
+}
+
+pub fn load_token(id: &str) -> Option<TokenSet> {
+    if let Some(entry) = keyring_entry(id) {
+        if let Ok(s) = entry.get_password() {
+            if let Ok(t) = serde_json::from_str(&s) {
+                return Some(t);
+            }
+        }
+    }
+    load_token_file().remove(id)
+}
+
+pub fn delete_token(id: &str) {
+    if let Some(entry) = keyring_entry(id) {
+        let _ = entry.delete_credential();
+    }
+    let mut map = load_token_file();
+    if map.remove(id).is_some() {
+        let _ = save_token_file(&map);
+    }
+}

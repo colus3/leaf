@@ -1,15 +1,24 @@
-//! `leaf` CLI: 문서를 텍스트로 읽는 가능성 확인용 최소 구현.
+//! `leaf` CLI: 문서를 텍스트로 읽는 가능성 확인용 최소 구현 + git 서비스 연결.
+mod connect;
+mod store;
+
 use leaf_core::{FileKind, FileNode, Vault};
 use std::process::ExitCode;
 
-const USAGE: &str = "사용법: leaf [-C 볼트경로] <ls|read|search|links|pull|mcp> [인자]
+const USAGE: &str = "사용법: leaf [-C 볼트경로] <명령> [인자]
+볼트:
   ls [경로]        파일 트리
   read <문서>      문서 읽기 (이름 또는 경로, 위키링크 규칙)
   search <질의>    전체 검색
   links <문서>     나가는 링크와 백링크
-  pull             git pull (fast-forward)
+  pull             git pull (연결 또는 LEAF_GIT_USER / LEAF_GIT_TOKEN 으로 인증)
   mcp              볼트를 MCP 서버로 제공 (stdio, 읽기 전용)
-  PAT 는 환경변수 LEAF_GIT_USER / LEAF_GIT_TOKEN";
+git 서비스 연결 (선택 사항):
+  connect <github|gitlab|bitbucket|git> [--host H] [--token] [--user U] [--client-id ID] [--no-browser]
+  connections                       연결 목록 (별칭 accounts)
+  disconnect <연결>                 연결 해제 (별칭 logout)
+  repo list [--connection 연결]     연결한 계정의 저장소
+  repo add <owner/name|URL> [경로] [--connection 연결]   clone 하고 등록";
 
 fn main() -> ExitCode {
     match run() {
@@ -33,6 +42,18 @@ fn run() -> Result<(), String> {
     }
     let Some(cmd) = args.first().cloned() else { return Err(USAGE.into()) };
     let rest = &args[1..];
+    // 볼트가 필요 없는 명령
+    match cmd.as_str() {
+        "connect" | "login" => return connect::connect(rest),
+        "connections" | "accounts" => return connect::connections(),
+        "disconnect" | "logout" => return connect::disconnect(rest),
+        "repo" => return connect::repo(rest),
+        "help" | "-h" | "--help" => {
+            println!("{USAGE}");
+            return Ok(());
+        }
+        _ => {}
+    }
     let vault = Vault::open(&root).map_err(|e| e.to_string())?;
     let doc = |name: &str| -> Result<String, String> {
         vault.resolve_wikilink(name).ok_or_else(|| format!("문서를 찾을 수 없음: {name}"))
@@ -73,10 +94,7 @@ fn run() -> Result<(), String> {
             leaf_core::mcp::serve_stdio(vault).map_err(|e| format!("MCP 입출력 오류: {e}"))?;
         }
         "pull" => {
-            let cred = std::env::var("LEAF_GIT_TOKEN").ok().map(|token| leaf_core::Credentials {
-                username: std::env::var("LEAF_GIT_USER").unwrap_or_else(|_| "git".into()),
-                token,
-            });
+            let cred = connect::credentials_for_repo(std::path::Path::new(&root))?;
             let out = leaf_core::git::pull(&root, cred.as_ref()).map_err(|e| e.to_string())?;
             println!("{out:?}");
         }

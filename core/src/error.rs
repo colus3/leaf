@@ -32,6 +32,16 @@ pub enum ErrorKind {
     LocalChanges,
     /// 커밋할 변경 없음
     NothingToCommit,
+    /// git 서비스 연결: client_id 미설정, 앱에서 Device Flow 꺼짐 등 (앱 등록·설정 문제. 사용자는 "토큰으로 연결"로 우회)
+    NotConfigured,
+    /// 이 서비스·호스트에서 지원하지 않는 기능 (예: Bitbucket 브라우저 승인, Other 저장소 목록)
+    Unsupported,
+    /// Device Flow 승인 코드가 만료됨 (새로 시작)
+    Expired,
+    /// 사용자가 승인을 거부하거나 취소함
+    Denied,
+    /// 저장된 연결(OAuth 토큰)이 만료·취소되어 갱신할 수 없음 -> 앱은 "다시 연결"을 안내 (토큰 연결의 401 은 `Auth`)
+    ReconnectRequired,
 }
 
 pub type Result<T> = std::result::Result<T, LeafError>;

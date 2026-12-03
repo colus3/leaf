@@ -4,7 +4,35 @@ Linux CLI (문서를 텍스트로 읽기). 지금은 가능성 확인 단계. �
 
 ```sh
 leaf [-C 볼트경로] ls [경로] | read <문서> | search <질의> | links <문서> | pull | mcp
+leaf connect <github|gitlab|bitbucket|git> [--host H] [--token] [--user U] [--client-id ID] [--no-browser]
+leaf connections | disconnect <연결> | repo list [--connection 연결] | repo add <owner/name|URL> [경로] [--connection 연결]
 ```
+
+## git 서비스 연결 (선택 사항)
+
+연결은 **선택 사항**이다. 연결이 없어도 `-C 경로` 명령, 공개 저장소 `repo add <URL>`, `LEAF_GIT_USER`/`LEAF_GIT_TOKEN` 환경변수 인증은 그대로 된다.
+(`login`/`accounts`/`logout` 은 `connect`/`connections`/`disconnect` 의 별칭.)
+
+```sh
+leaf connect github                     # 코드 표시 → 브라우저에서 승인 (Device Flow)
+leaf connect gitlab --host gitlab.example.com --client-id <그 서버의 Application ID>
+leaf connect github --token             # 토큰으로 연결 (LEAF_GIT_TOKEN 또는 입력, 화면에 안 보임)
+leaf connect git --host git.corp.example --user me     # 사내 git: 토큰 연결만
+leaf connections                        # 연결과 등록한 저장소
+leaf repo list                          # 연결한 계정의 저장소
+leaf repo add me/wiki [~/wiki]          # clone + 등록 (연결이 여럿이면 --connection)
+leaf repo add https://github.com/o/r    # URL: 맞는 연결이 있으면 쓰고, 없으면 인증 없이 (공개 저장소)
+leaf -C ~/wiki pull                     # 저장소에 기억한 연결로 인증, 만료가 가까우면 자동 갱신
+leaf disconnect github.com/me           # 토큰 삭제 + 서비스 쪽 승인 취소 링크 안내
+```
+
+- 연결 id: `<host>/<login>`. `disconnect` 는 id 대신 유일한 login·host·서비스 이름도 받는다.
+- 저장 위치: 연결 정보·등록 저장소는 `<설정 폴더>/connections.json`(권한 600), 토큰은 OS 보안 저장소(macOS Keychain, Windows 자격 증명 관리자, Linux secret-service). 보안 저장소를 못 쓰면(헤드리스 Linux) `<설정 폴더>/tokens.json`(권한 600)에 저장하고 알린다.
+- 설정 폴더: `LEAF_CONFIG_DIR` > Windows `%APPDATA%\leaf` > `$XDG_CONFIG_HOME/leaf` > `~/.config/leaf`. `LEAF_TOKEN_STORE=file` 이면 보안 저장소 대신 파일만.
+- 저장소가 고른 연결은 그 저장소의 `.git/config` 에 `leaf.connection` 으로 기억한다 (desktop 과 공유).
+- pull 인증 순서: `LEAF_GIT_TOKEN` > 저장소에 기억한 연결 > 원격 URL 의 host·owner 로 고른 연결 > 없음.
+- client_id 는 아직 미등록: `LEAF_GITHUB_CLIENT_ID`, `LEAF_GITHUB_APP_SLUG`, `LEAF_GITLAB_CLIENT_ID` 로 넣을 수 있다. 없으면 `connect` 가 "토큰으로 연결"을 안내한다.
+- 규칙 상세는 `core/README.md` 의 "git 서비스 연결". 테스트: `cli/tests/connect.rs`(네트워크 없음).
 
 ## `leaf mcp` — 볼트를 MCP 서버로 제공
 
