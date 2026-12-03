@@ -5,11 +5,9 @@ struct SyncView: View {
     @Environment(Workspace.self) private var workspace
     @Environment(\.dismiss) private var dismiss
     @Environment(\.openURL) private var openURL
-    @State private var username = ""
-    @State private var token = ""
-    @State private var loadedHost: String?
-    @FocusState private var isTokenFocused: Bool
+    @Environment(ConnectionStore.self) private var connections
     @State private var isAutoPushConfirmShown = false
+    @State private var connectStart: ConnectStart?
 
     var body: some View {
         let sync = workspace.sync
@@ -39,8 +37,10 @@ struct SyncView: View {
                 ToolbarItem(placement: .confirmationAction) { Button("완료") { dismiss() } }
             }
             .onAppear { sync.refresh() }
-            .onChange(of: sync.remoteHost) { loadCredentials() }
-            .onAppear { loadCredentials() }
+            .sheet(item: $connectStart) { start in
+                ConnectServiceView(start: start) { _ in sync.connectionsChanged() }
+                    .tint(LeafColor.accent)
+            }
         }
         #if os(macOS)
         .frame(minWidth: 420, minHeight: 520)
@@ -85,12 +85,7 @@ struct SyncView: View {
                     .foregroundStyle(sync.lastFailed ? LeafColor.red : LeafColor.green)
                     .font(.callout)
                 if sync.lastFailed, sync.problemKind == .authentication {
-                    Button("토큰 다시 입력") { isTokenFocused = true }
-                        .buttonStyle(.bordered)
-                    if sync.remoteHost == "github.com" {
-                        Button("GitHub 토큰 만들기 ↗") { openURL(GitRemote.githubTokenURL) }
-                            .buttonStyle(.bordered)
-                    }
+                    authFixButtons(sync)
                 } else if sync.lastFailed, sync.problemKind == .network {
                     Button("다시 시도") { sync.pull() }
                         .buttonStyle(.bordered)
@@ -214,10 +209,9 @@ struct SyncView: View {
                 Label("자동 동기화를 멈췄습니다 — \(failure.title): \(failure.reason)", systemImage: "exclamationmark.triangle")
                     .font(.callout).foregroundStyle(LeafColor.orange)
                 if failure.kind == .authentication {
-                    Text("아래 인증에 토큰(PAT)을 다시 저장하면 자동 동기화가 다시 시작됩니다.")
+                    Text("계정을 다시 연결하거나 토큰으로 연결하면 자동 동기화가 다시 시작됩니다.")
                         .font(.caption).foregroundStyle(LeafColor.muted)
-                    Button("토큰 다시 입력") { isTokenFocused = true }
-                        .buttonStyle(.bordered)
+                    authFixButtons(sync)
                 }
                 Button("다시 시도") { sync.retryAuto() }
                     .buttonStyle(.bordered)
@@ -239,25 +233,58 @@ struct SyncView: View {
         }
     }
 
-    private func authSection(_ sync: SyncModel) -> some View {
-        Section {
-            TextField("사용자 이름", text: $username)
-                .textContentType(.username)
-                .autocorrectionDisabled()
-                #if os(iOS)
-                .textInputAutocapitalization(.never)
-                #endif
-            SecureField("Personal Access Token", text: $token)
-                .focused($isTokenFocused)
-                .textContentType(.password)
-            Button("Keychain에 저장") {
-                sync.saveCredentials(GitCredentials(username: username, token: token))
+    /// 인증 실패를 고치는 버튼: 쓰던 연결을 다시 연결, 연결이 없으면 계정 연결/토큰으로 연결
+    @ViewBuilder
+    private func authFixButtons(_ sync: SyncModel) -> some View {
+        if let c = sync.connection {
+            Button(c.method == .oauth ? "다시 연결" : "토큰 바꾸기") { connectStart = .reconnect(c) }
+                .buttonStyle(.bordered)
+            if c.service == .github, c.method == .oauth, !sync.needsReconnect, let url = ServiceAuth.appInstallURL(.github) {
+                Button("Leaf Wiki 앱에 이 저장소 추가 ↗") { openURL(url) }
+                    .buttonStyle(.bordered)
             }
-            .disabled(sync.remoteHost == nil)
+        } else if let host = sync.remoteHost {
+            Button("계정 연결") { connectStart = .forHost(host) }
+                .buttonStyle(.bordered)
+            Button("토큰으로 연결") { connectStart = .token(GitService.forHost(host) ?? .other, host: host, username: nil) }
+                .buttonStyle(.bordered)
+        }
+    }
+
+    /// 이 저장소에 쓰는 연결 (`.git/config` 의 `leaf.connection` 또는 자동 규칙)
+    private func authSection(_ sync: SyncModel) -> some View {
+        let host = sync.remoteHost
+        let candidates = host.map { h in connections.connections.filter { $0.host == h } } ?? []
+        return Section {
+            if let c = sync.connection {
+                ConnectionRow(connection: c, needsReconnect: sync.needsReconnect)
+                if sync.needsReconnect {
+                    Label("연결이 만료되었거나 취소되었습니다.", systemImage: "exclamationmark.triangle")
+                        .font(.callout).foregroundStyle(LeafColor.orange)
+                    Button("다시 연결") { connectStart = .reconnect(c) }
+                        .buttonStyle(.borderedProminent)
+                }
+                if candidates.count > 1 {
+                    Picker("사용할 계정", selection: Binding(
+                        get: { sync.preferredConnectionID ?? "" },
+                        set: { sync.useConnection($0.isEmpty ? nil : $0) }
+                    )) {
+                        Text("자동").tag("")
+                        ForEach(candidates) { Text($0.title).tag($0.id) }
+                    }
+                }
+            } else if let host {
+                Text("\(host)에 연결된 계정이 없습니다. 공개 저장소는 연결 없이 받을 수 있습니다.")
+                    .font(.callout).foregroundStyle(LeafColor.muted)
+                Button("계정 연결") { connectStart = .forHost(host) }
+                Button("토큰으로 연결") { connectStart = .token(GitService.forHost(host) ?? .other, host: host, username: nil) }
+            } else {
+                Text("원격 저장소가 없습니다.").foregroundStyle(LeafColor.muted)
+            }
         } header: {
-            Text("인증 (\(sync.remoteHost ?? "원격 없음"))")
+            Text("인증 (\(host ?? "원격 없음"))")
         } footer: {
-            Text("HTTPS + PAT 방식입니다. 토큰은 기기의 Keychain에만 저장됩니다.")
+            Text("연결은 설정 → 연결된 서비스에서 관리합니다. 토큰은 Keychain에만 저장됩니다.")
         }
     }
 
@@ -281,14 +308,5 @@ struct SyncView: View {
         case .deleted: LeafColor.orange
         case .conflicted: LeafColor.red
         }
-    }
-
-    private func loadCredentials() {
-        let host = workspace.sync.remoteHost
-        guard host != loadedHost else { return }
-        loadedHost = host
-        let saved = workspace.sync.credentials
-        username = saved?.username ?? ""
-        token = saved?.token ?? ""
     }
 }

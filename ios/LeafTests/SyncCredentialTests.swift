@@ -31,26 +31,36 @@ struct SyncCredentialTests {
         #expect(LeafGit.remoteURL(at: base) == nil) // 저장소가 아님
     }
 
-    @Test func localRepoWithoutOriginHasNoRemote() throws {
+    @MainActor @Test func localRepoWithoutOriginHasNoRemote() async throws {
         let (base, repo) = try makeRepo(origin: nil)
         defer { try? FileManager.default.removeItem(at: base) }
         #expect(LeafGit.isRepository(at: repo))
         #expect(LeafGit.remoteURL(at: repo) == nil)
-        #expect(SyncModel.credentials(for: repo) == nil)
+        let store = ConnectionStore(secrets: MemoryConnectionSecrets(), http: MockHTTP(), defaults: UserDefaults(suiteName: "leaf-test-\(UUID())")!)
+        #expect(try await store.credentials(for: repo) == nil)
     }
 
-    @Test func credentialsComeFromVaultOrigin() throws {
+    /// 자격 증명은 status 가 아니라 볼트의 origin(과 `.git/config` 의 leaf.connection)으로 찾는다.
+    /// 기존 호스트 단위 PAT(GitKeychain)도 토큰 연결로 옮겨져 그대로 쓰인다.
+    @MainActor @Test func credentialsComeFromVaultOrigin() async throws {
         let host = "leaf-test-\(UUID().uuidString.prefix(8).lowercased()).invalid"
         let (base, repo) = try makeRepo(origin: "https://\(host)/someone/private.git")
-        defer {
-            try? FileManager.default.removeItem(at: base)
-            GitKeychain.delete(host: host)
-        }
+        defer { try? FileManager.default.removeItem(at: base) }
         let saved = GitCredentials(username: "someone", token: "test-token")
-        GitKeychain.save(saved, host: host)
-        // Keychain을 쓸 수 없는 환경(호스트 앱 없음 등)이면 확인할 수 없다.
-        guard GitKeychain.load(host: host) != nil else { return }
-        #expect(SyncModel.credentials(for: repo) == saved)
+        let secrets = MemoryConnectionSecrets(legacy: [host: saved])
+        let store = ConnectionStore(secrets: secrets, http: MockHTTP(), defaults: UserDefaults(suiteName: "leaf-test-\(UUID())")!)
+        #expect(try await store.credentials(for: repo) == saved)
+
+        // 같은 호스트에 계정이 둘이면 저장소에 기억한 연결을 쓴다
+        let other = ServiceAuth.offlineTokenConnection(service: .other, host: host, username: "work")
+        store.add(ConnectResult(connection: other, tokens: GitTokenSet(accessToken: "work-token")))
+        try LeafGit.setRepoConnection(at: repo, id: other.id)
+        #expect(LeafGit.repoConnection(at: repo) == "\(host)/work")
+        #expect(try await store.credentials(for: repo) == GitCredentials(username: "work", token: "work-token"))
+        try LeafGit.setRepoConnection(at: repo, id: nil)
+        #expect(LeafGit.repoConnection(at: repo) == nil)
+        // owner(someone)와 같은 계정이 우선
+        #expect(try await store.credentials(for: repo) == saved)
     }
 
     /// attach가 이전 볼트의 status를 남기지 않아야 한다.

@@ -99,39 +99,63 @@ final class SyncModel {
 
     var isBusy: Bool { busyLabel != nil }
 
-    init() {
+    init(connections: ConnectionStore = .shared) {
+        self.connections = connections
         authorName = UserDefaults.standard.string(forKey: "gitAuthorName") ?? "Leaf"
         authorEmail = UserDefaults.standard.string(forKey: "gitAuthorEmail") ?? "leaf@localhost"
     }
 
     var remoteHost: String? {
         guard let url = status?.remoteURL else { return nil }
-        return Self.host(of: url)
+        let host = GitRemote.provider(for: url).host
+        return host.isEmpty ? nil : host
     }
 
     nonisolated static func host(of remote: String) -> String? {
         URL(string: remote)?.host()
     }
 
-    /// 화면 표시용(인증 섹션). 상태를 읽은 뒤에만 값이 있으므로 git 동작에는 쓰지 않는다 —
-    /// 동작은 `credentials(for:)`로 그 시점 볼트의 원격 주소에서 직접 찾는다.
-    var credentials: GitCredentials? { remoteHost.flatMap { GitKeychain.load(host: $0) } }
+    // MARK: - 연결
 
-    /// 볼트의 origin 주소(호스트)로 Keychain에서 자격 증명을 찾는다. 블로킹이므로 백그라운드에서 부른다.
-    /// `status`가 아직 없거나 이전 볼트의 것이어도 항상 현재 볼트 기준으로 찾게 하려는 것.
-    nonisolated static func credentials(for root: URL) -> GitCredentials? {
-        guard let remote = LeafGit.remoteURL(at: root), let host = host(of: remote) else { return nil }
-        return GitKeychain.load(host: host)
+    @ObservationIgnored let connections: ConnectionStore
+    /// 이 저장소에 기억해 둔 연결 id (`.git/config` 의 `leaf.connection`). refresh 때 읽는다.
+    private(set) var preferredConnectionID: String?
+
+    /// 화면 표시용: 이 볼트의 원격에 쓰는 연결. git 동작은 `ConnectionStore.credentials(for:)`로 그 시점에 다시 찾는다.
+    var connection: GitConnection? {
+        guard let remote = status?.remoteURL else { return nil }
+        return connections.connection(forRemote: remote, preferred: preferredConnectionID)
     }
 
-    func saveCredentials(_ credentials: GitCredentials) {
-        guard let host = remoteHost else { return }
-        if credentials.isEmpty {
-            GitKeychain.delete(host: host)
-        } else {
-            GitKeychain.save(credentials, host: host)
-            // 인증 실패로 멈춘 자동 동기화는 새 토큰으로 바로 다시 시도한다.
-            if autoFailure?.kind == .authentication { retryAuto() }
+    /// 이 볼트의 연결을 다시 연결해야 하는가 (사이드바·동기화 화면 표시용)
+    var needsReconnect: Bool { connection.map { connections.needsReconnect($0.id) } ?? false }
+
+    /// 이 저장소에 쓸 연결을 고른다 (nil 이면 기억을 지우고 자동 규칙으로).
+    func useConnection(_ id: String?) {
+        guard let root else { return }
+        try? LeafGit.setRepoConnection(at: root, id: id)
+        preferredConnectionID = id
+        connectionsChanged()
+    }
+
+    /// 연결을 추가·다시 연결했을 때: 인증 실패로 멈춘 자동 동기화를 바로 다시 시도한다.
+    func connectionsChanged() {
+        if autoFailure?.kind == .authentication { retryAuto() }
+        if lastFailed, problemKind == .authentication {
+            lastMessage = nil
+            lastFailed = false
+            problemKind = nil
+        }
+    }
+
+    /// 볼트의 원격에 맞는 자격 증명. 다시 연결이 필요하면 인증 오류로 던진다.
+    private func resolveCredentials(_ root: URL) async throws(GitError) -> GitCredentials? {
+        do {
+            return try await connections.credentials(for: root)
+        } catch let error as ConnectError {
+            throw error.gitError
+        } catch {
+            throw GitError(error.localizedDescription, kind: .network)
         }
     }
 
@@ -143,6 +167,7 @@ final class SyncModel {
         // 이전 볼트의 상태가 남아 있으면 원격 판단·자격 증명 조회가 어긋난다. 새로 읽을 때까지 비운다.
         status = nil
         isRepository = false
+        preferredConnectionID = nil
         problemFiles = []
         problemKind = nil
         lastMessage = nil
@@ -171,13 +196,14 @@ final class SyncModel {
             return
         }
         Task {
-            let result = await Task.detached(priority: .utility) { () -> GitStatus? in
-                guard LeafGit.isRepository(at: root) else { return nil }
-                return try? LeafGit.status(at: root)
+            let (result, preferred) = await Task.detached(priority: .utility) { () -> (GitStatus?, String?) in
+                guard LeafGit.isRepository(at: root) else { return (nil, nil) }
+                return (try? LeafGit.status(at: root), LeafGit.repoConnection(at: root))
             }.value
             guard root == self.root else { return }
             isRepository = result != nil
             status = result
+            preferredConnectionID = preferred
         }
     }
 
@@ -186,8 +212,7 @@ final class SyncModel {
     func pull() {
         guard let root, !isBusy else { return }
         let identity = GitIdentity(name: authorName, email: authorEmail)
-        run("pull 중…") {
-            let credentials = Self.credentials(for: root)
+        run("pull 중…") { credentials in
             switch try LeafGit.pull(at: root, credentials: credentials, identity: identity) {
             case .upToDate: return "이미 최신입니다."
             case .fastForwarded(let n): return "\(n)개 파일을 가져왔습니다."
@@ -209,8 +234,7 @@ final class SyncModel {
         let identity = GitIdentity(name: authorName, email: authorEmail)
         let typed = commitMessage.trimmingCharacters(in: .whitespacesAndNewlines)
         let message = typed.isEmpty ? defaultCommitMessage : typed
-        run("commit · push 중…") {
-            let credentials = Self.credentials(for: root)
+        run("commit · push 중…") { credentials in
             // status가 아직 안 읽혔을 수 있으므로 변경 여부도 그 자리에서 확인한다.
             let hasChanges = !(try LeafGit.status(at: root).isClean)
             if hasChanges {
@@ -226,7 +250,7 @@ final class SyncModel {
         let identity = GitIdentity(name: authorName, email: authorEmail)
         let typed = commitMessage.trimmingCharacters(in: .whitespacesAndNewlines)
         let message = typed.isEmpty ? defaultCommitMessage : typed
-        run("commit 중…") {
+        run("commit 중…", needsCredentials: false) { _ in
             try LeafGit.commitAll(at: root, message: message, identity: identity)
             return "commit했습니다."
         } onSuccess: { [self] in commitMessage = "" }
@@ -234,19 +258,28 @@ final class SyncModel {
 
     private func run(
         _ label: String,
-        work: @escaping @Sendable () throws -> String,
+        needsCredentials: Bool = true,
+        work: @escaping @Sendable (GitCredentials?) throws -> String,
         onSuccess: (() -> Void)? = nil
     ) {
+        guard let root else { return }
         busyLabel = label
         lastMessage = nil
         problemFiles = []
         problemKind = nil
         Task {
-            let outcome = await Task.detached(priority: .userInitiated) { () -> Result<String, GitError> in
-                do { return .success(try work()) }
-                catch let error as GitError { return .failure(error) }
-                catch { return .failure(GitError(error.localizedDescription)) }
-            }.value
+            let outcome: Result<String, GitError>
+            do throws(GitError) {
+                // 연결 토큰이 만료가 가까우면 여기서 갱신한다 (네트워크). 실패하면 git 작업 없이 끝낸다.
+                let credentials = needsCredentials ? try await resolveCredentials(root) : nil
+                outcome = await Task.detached(priority: .userInitiated) { () -> Result<String, GitError> in
+                    do { return .success(try work(credentials)) }
+                    catch let error as GitError { return .failure(error) }
+                    catch { return .failure(GitError(error.localizedDescription)) }
+                }.value
+            } catch {
+                outcome = .failure(error)
+            }
             busyLabel = nil
             switch outcome {
             case .success(let message):
@@ -303,10 +336,14 @@ final class SyncModel {
         isAutoRunning = true
         Task {
             // 저장소 여부·원격·자격 증명은 `status`(비동기로 채워짐)에 기대지 않고 이 볼트에서 직접 읽는다.
+            let credentials: GitCredentials?
+            do throws(GitError) { credentials = try await resolveCredentials(root) } catch {
+                finishAuto(.failure(error), root: root, action: .receive)
+                return
+            }
             let outcome = await Task.detached(priority: .utility) { () -> Result<Int, GitError>? in
                 // git 저장소가 아니거나 origin이 없는 로컬 저장소는 동기화 대상이 아니다.
                 guard LeafGit.remoteURL(at: root) != nil else { return nil }
-                let credentials = Self.credentials(for: root)
                 do {
                     switch try LeafGit.pull(at: root, credentials: credentials, identity: identity) {
                     case .upToDate: return .success(0)
@@ -335,9 +372,13 @@ final class SyncModel {
         guard let root, !isBusy, !isAutoRunning, !isPaused, autoFailure == nil else { return }
         let identity = GitIdentity(name: authorName, email: authorEmail)
         isAutoRunning = true
+        let credentials: GitCredentials?
+        do throws(GitError) { credentials = try await resolveCredentials(root) } catch {
+            finishAuto(.failure(error), root: root, action: .sync)
+            return
+        }
         let outcome = await Task.detached(priority: .utility) { () -> Result<Int, GitError>? in
             guard LeafGit.remoteURL(at: root) != nil else { return nil }
-            let credentials = Self.credentials(for: root)
             do {
                 let result = try LeafGit.sync(at: root, credentials: credentials, identity: identity, message: nil)
                 return .success(result.receivedFiles)
@@ -394,7 +435,9 @@ final class SyncModel {
             case .noUpstream:
                 break // 빈 원격: 첫 push 전이라 받을 것이 없다
             case .authentication, .rejected:
-                let reason = error.kind == .authentication ? "인증 필요" : "원격에 새 변경이 있음"
+                let reason = error.kind == .authentication
+                    ? (needsReconnect ? "다시 연결 필요" : "인증 필요")
+                    : "원격에 새 변경이 있음"
                 autoFailure = AutoSyncFailure(action: action, kind: error.kind, reason: reason)
                 if !didToastFailure {
                     didToastFailure = true
@@ -412,8 +455,7 @@ final class SyncModel {
         guard let root, !isBusy else { return }
         let identity = GitIdentity(name: authorName, email: authorEmail)
         let typed = commitMessage.trimmingCharacters(in: .whitespacesAndNewlines)
-        run("동기화 중…") {
-            let credentials = Self.credentials(for: root)
+        run("동기화 중…") { credentials in
             let r = try LeafGit.sync(at: root, credentials: credentials, identity: identity, message: typed.isEmpty ? nil : typed)
             var parts: [String] = []
             if r.committed { parts.append("commit") }

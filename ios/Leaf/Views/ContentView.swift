@@ -4,6 +4,8 @@ struct ContentView: View {
     @Environment(Workspace.self) private var workspace
     @Environment(\.scenePhase) private var scenePhase
     @State private var isCloneShown = false
+    @State private var isSettingsShown = false
+    @Environment(ConnectionStore.self) private var connections
     @Environment(\.horizontalSizeClass) private var sizeClass
     @State private var compactColumn: NavigationSplitViewColumn = .sidebar
     @State private var columnVisibility: NavigationSplitViewVisibility = .automatic
@@ -36,6 +38,8 @@ struct ContentView: View {
             .navigationSplitViewColumnWidth(min: 200, ideal: 260)
             .toolbar {
                 ToolbarItemGroup {
+                    Button("설정", systemImage: connections.anyNeedsReconnect ? "gearshape.fill" : "gearshape") { isSettingsShown = true }
+                        .accessibilityIdentifier("settings")
                     Button("저장소 복제", systemImage: "square.and.arrow.down") { isCloneShown = true }
                     Button("폴더 열기", systemImage: "folder.badge.plus") {
                         workspace.isImporterPresented = true
@@ -125,6 +129,7 @@ struct ContentView: View {
         }
         .animation(.default, value: workspace.sync.toast)
         .sheet(isPresented: $isCloneShown) { CloneView().tint(LeafColor.accent) }
+        .sheet(isPresented: $isSettingsShown) { SettingsView().tint(LeafColor.accent) }
         .sheet(isPresented: $isSearchSheetShown) { SearchView().tint(LeafColor.accent) }
         .sheet(isPresented: $workspace.isSyncPresented) { SyncView().tint(LeafColor.accent) }
         // 넓은 화면(iPad, Mac)에서는 오른쪽 패널, 좁은 화면(iPhone)에서는 시트로 보인다.
@@ -151,6 +156,8 @@ struct ContentView: View {
         // 실행 직후의 첫 활성화는 건너뛴다: 볼트를 열면서 이미 스캔·자동 받기를 시작했으므로 두 번 돌게 된다.
         .onChange(of: scenePhase) { _, phase in
             if phase == .background { wasInBackground = true }
+            // 다른 기기에서 iCloud 키체인으로 추가·해제된 연결을 반영한다
+            if phase == .active { connections.reload() }
             guard workspace.rootURL != nil else { return }
             if phase == .active, wasInBackground {
                 wasInBackground = false

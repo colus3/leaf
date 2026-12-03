@@ -37,6 +37,33 @@ final class ScreenTests: XCTestCase {
 
     private var isPad: Bool { UIDevice.current.userInterfaceIdiom == .pad }
 
+    /// 설정 → 서비스 연결 → GitHub → 브라우저로 연결 → 승인 코드 표시까지.
+    /// 실제 GitHub 에 device code 를 요청하므로(승인은 하지 않음) LEAF_TEST_DEVICE_FLOW=1 일 때만 돈다.
+    func testConnectServiceShowsDeviceCode() throws {
+        guard ProcessInfo.processInfo.environment["LEAF_TEST_DEVICE_FLOW"] == "1" else {
+            throw XCTSkip("LEAF_TEST_DEVICE_FLOW=1 일 때만 실행 (GitHub 에 요청을 보냄)")
+        }
+        let prefix = isPad ? "pad" : "phone"
+        app.launch()
+        let settings = app.buttons["settings"]
+        XCTAssertTrue(settings.waitForExistence(timeout: 10))
+        settings.tap()
+        XCTAssertTrue(app.buttons["settings-add-connection"].waitForExistence(timeout: 5))
+        shot("\(prefix)-settings")
+        app.buttons["settings-add-connection"].tap()
+        XCTAssertTrue(app.buttons["connect-github"].waitForExistence(timeout: 5))
+        shot("\(prefix)-connect-chooser")
+        app.buttons["connect-github"].tap()
+        XCTAssertTrue(app.buttons["connect-browser"].waitForExistence(timeout: 5))
+        shot("\(prefix)-connect-github")
+        app.buttons["connect-browser"].tap()
+        XCTAssertTrue(app.staticTexts["device-user-code"].waitForExistence(timeout: 20))
+        shot("\(prefix)-connect-device-code")
+        app.buttons["device-copy-open"].tap()
+        sleep(3)
+        shot("\(prefix)-connect-web-auth")
+    }
+
     /// 없는 위키링크를 누르면 새 문서 확인창이 뜬다.
     func testMissingLinkAsksToCreate() throws {
         try launch(["-LeafOpenDoc", "wiki/Syntax.md"])

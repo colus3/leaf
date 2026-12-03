@@ -221,6 +221,10 @@ struct SyncStatusBar: View {
         if sync.lastFailed, let message = sync.lastMessage {
             return (LeafColor.red, "▲ " + message.prefix(24))
         }
+        // 연결 토큰이 만료되어 다시 연결해야 하면 먼저 알린다. 누르면 동기화 화면에서 [다시 연결]이 보인다.
+        if sync.needsReconnect, let c = sync.connection {
+            return (LeafColor.orange, "다시 연결 필요 · \(c.service.title) \(c.login)")
+        }
         // 자동 동기화가 멈춘 상태임을 함께 알린다. 누르면 동기화 화면에서 이유와 [다시 시도]가 보인다.
         if let failure = sync.autoFailure {
             return (LeafColor.orange, "\(failure.title) · \(failure.reason.prefix(16)) · 자동 멈춤")

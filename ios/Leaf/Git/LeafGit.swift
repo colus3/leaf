@@ -52,6 +52,39 @@ enum LeafGit {
         return remoteURL(repo)
     }
 
+    // MARK: - 저장소별 연결 (`.git/config` 의 `leaf.connection`, core `git::repo_connection` 과 같은 키)
+
+    /// 저장소에 기억해 둔 연결 id. 없거나 저장소가 아니면 nil.
+    static func repoConnection(at directory: URL) -> String? {
+        guard let repo = try? open(directory) else { return nil }
+        defer { git_repository_free(repo) }
+        var config: OpaquePointer?
+        guard git_repository_config(&config, repo) == 0, let config else { return nil }
+        defer { git_config_free(config) }
+        var buf = git_buf()
+        defer { git_buf_dispose(&buf) }
+        guard git_config_get_string_buf(&buf, config, "leaf.connection") == 0, let ptr = buf.ptr else { return nil }
+        let value = String(cString: ptr)
+        return value.isEmpty ? nil : value
+    }
+
+    /// 저장소에 쓸 연결 id 를 기억한다 (nil 이면 지움). 저장소 로컬 `.git/config` 에만 쓴다.
+    static func setRepoConnection(at directory: URL, id: String?) throws {
+        let repo = try open(directory)
+        defer { git_repository_free(repo) }
+        var config: OpaquePointer?
+        try check(git_repository_config(&config, repo))
+        defer { git_config_free(config) }
+        var local: OpaquePointer?
+        try check(git_config_open_level(&local, config, GIT_CONFIG_LEVEL_LOCAL))
+        defer { git_config_free(local) }
+        if let id, !id.isEmpty {
+            try check(git_config_set_string(local, "leaf.connection", id))
+        } else {
+            _ = git_config_delete_entry(local, "leaf.connection") // 없으면 오류라서 무시
+        }
+    }
+
     static func status(at directory: URL) throws -> GitStatus {
         let repo = try open(directory)
         defer { git_repository_free(repo) }

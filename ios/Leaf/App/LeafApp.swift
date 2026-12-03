@@ -8,6 +8,7 @@ struct LeafApp: App {
         WindowGroup {
             ContentView()
                 .environment(workspace)
+                .environment(ConnectionStore.shared)
         }
         .commands {
             CommandGroup(replacing: .newItem) {

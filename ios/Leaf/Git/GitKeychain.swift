@@ -1,9 +1,11 @@
 import Foundation
 import Security
 
-/// PAT를 Keychain에 저장한다. 호스트(github.com 등) 하나당 계정 하나.
+/// 예전 방식: PAT를 호스트(github.com 등) 하나당 하나씩 Keychain에 저장했다.
+/// 지금은 "연결"(ConnectionStore)로 옮겼다. 이 타입은 기존 사용자의 항목을 읽어 토큰 연결로 옮기는 데만 쓴다
+/// (`ConnectionStore.migrateLegacy`). 새로 저장하지 않는다.
 enum GitKeychain {
-    private static let service = "com.donghwan.leaf.git"
+    static let service = "com.donghwan.leaf.git"
 
     static func load(host: String) -> GitCredentials? {
         let query: [String: Any] = [
