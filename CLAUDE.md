@@ -29,6 +29,10 @@ LLM이 작성한 문서(llm-wiki 등)를 읽고 간단히 고치는 Obsidian 비
 - git 호스팅(2026-11-18): GitHub 먼저 제대로 지원하고, GitLab·Bitbucket은 나중에 추가한다(호스트별 안내 구조는 확장 가능하게).
   시스템 git이 없어도 동작해야 한다 — desktop/CLI는 libgit2·OpenSSL 정적 포함, iOS는 libgit2 SPM, Android는 JGit. 전역 `~/.gitconfig`는 읽지 않는다.
 - 나중에 선택: Rust core를 UniFFI로 iOS/Android에 노출해 git·검색 로직을 공유할 수 있다.
+- 웹 버전(2026-12-04): **보류**. 여러 사람이 쓰는 웹은 로그인·서버·DB가 필요해 "서버 없음" 원칙과 맞지 않는다.
+  다시 검토할 때의 원칙: **앱(iOS·macOS·CLI)은 절대 서버에 의존하지 않고 로그인 없이 동작한다.**
+  서버가 생기더라도 웹 전용이고, 앱에는 선택 사항(예: "Leaf 계정 연결")으로만 붙인다(Obsidian 모델).
+  웹이 필요해지면 먼저 서버 없는 본인용 웹(브라우저 = 사용자, GitHub API로 커밋)을 검토한다.
 
 ## 저장소 구조
 
