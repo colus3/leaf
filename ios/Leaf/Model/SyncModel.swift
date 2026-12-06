@@ -507,33 +507,110 @@ final class SyncModel {
         }
     }
 
+    // MARK: - 원격 주소 바꾸기
+
+    /// 새 원격 주소에 쓸 연결: 고른 연결(저장소 목록에서 고른 경우)이 그 주소에 맞으면 그것, 아니면 자동 규칙.
+    func connectionForNewRemote(_ url: String, preferred: String?) -> GitConnection? {
+        connections.connection(forRemote: url, preferred: preferred)
+    }
+
+    /// 1단계: 새 주소에서 받아 보고(origin 은 그대로) 지금 기록과 공통 조상이 있는지 본다.
+    func probeRemote(_ url: String, preferred: String?) async throws -> RemoteProbe {
+        guard let root, !isBusy else { throw GitError("다른 git 작업이 끝난 뒤 다시 시도하세요.") }
+        busyLabel = "새 원격 확인 중…"
+        defer { busyLabel = nil }
+        let credentials: GitCredentials?
+        do {
+            credentials = try await connections.credentials(forRemote: url, preferred: preferred)?.1
+        } catch let error as ConnectError {
+            throw error.gitError
+        }
+        let result = await Task.detached(priority: .userInitiated) { () -> Result<RemoteProbe, GitError> in
+            do { return .success(try LeafGit.probeRemote(at: root, url: url, credentials: credentials)) }
+            catch let error as GitError { return .failure(error) }
+            catch { return .failure(GitError(error.localizedDescription)) }
+        }.value
+        switch result {
+        case .success(let probe): return probe
+        case .failure(let error):
+            guard error.kind == .authentication else { throw error }
+            let c = connections.connection(forRemote: url, preferred: preferred)
+            throw GitError(Self.authFailureMessage(remote: url, connection: c), kind: .authentication)
+        }
+    }
+
+    /// 2단계: origin 주소와 `leaf.connection` 을 바꾸고 새 원격에서 받아 원격 추적 브랜치를 맞춘다.
+    func applyRemote(_ url: String, preferred: String?) async throws {
+        guard let root, !isBusy else { throw GitError("다른 git 작업이 끝난 뒤 다시 시도하세요.") }
+        busyLabel = "원격 바꾸는 중…"
+        defer { busyLabel = nil }
+        let connectionID = connections.connection(forRemote: url, preferred: preferred)?.id
+        let credentials: GitCredentials?
+        do {
+            credentials = try await connections.credentials(forRemote: url, preferred: preferred)?.1
+        } catch let error as ConnectError {
+            throw error.gitError
+        }
+        let result = await Task.detached(priority: .userInitiated) { () -> GitError? in
+            do {
+                try LeafGit.setRemoteURL(at: root, url: url)
+                try LeafGit.setRepoConnection(at: root, id: connectionID)
+                // 옛 원격의 추적 브랜치가 남지 않게 지우면서 받는다.
+                try LeafGit.fetch(at: root, credentials: credentials, prune: true)
+                return nil
+            } catch let error as GitError { return error }
+            catch { return GitError(error.localizedDescription) }
+        }.value
+        preferredConnectionID = connectionID
+        // 옛 원격 기준의 오류·멈춤 상태는 새 원격과 상관없다.
+        autoFailure = nil
+        didToastFailure = false
+        isOffline = false
+        hasPendingReceive = false
+        lastFailed = false
+        lastMessage = result == nil ? "원격 주소를 바꿨습니다." : nil
+        problemFiles = []
+        problemKind = nil
+        refresh()
+        if let result { throw result }
+    }
+
+    /// 볼트 폴더를 옮기거나 지울 때 볼트별 자동 동기화 설정도 옮기거나 지운다.
+    nonisolated static func moveSettings(from old: URL, to new: URL?) {
+        let defaults = UserDefaults.standard
+        let oldKey = "autoSync:" + old.path
+        if let new, let data = defaults.data(forKey: oldKey) {
+            defaults.set(data, forKey: "autoSync:" + new.path)
+        }
+        defaults.removeObject(forKey: oldKey)
+    }
+
     // MARK: - clone
 
-    /// 문서 보관 폴더(Documents/Vaults) 아래에 저장소를 복제하고 폴더 URL을 돌려준다.
-    nonisolated static func clone(urlString: String, credentials: GitCredentials?) async throws -> URL {
+    /// 문서 보관 폴더(Documents/Vaults) 아래 `name` 폴더에 저장소를 복제하고 폴더 URL을 돌려준다.
+    /// 같은 이름이 있으면 덮어쓰지 않고 오류를 낸다(이름은 화면에서 먼저 묻는다).
+    /// 실패하거나 취소하면(`progress.cancel()`) 만들다 만 폴더를 지운다.
+    nonisolated static func clone(
+        urlString: String,
+        name: String,
+        credentials: GitCredentials?,
+        progress: GitProgress? = nil
+    ) async throws -> URL {
         let trimmed = urlString.trimmingCharacters(in: .whitespacesAndNewlines)
         guard let url = URL(string: trimmed), url.scheme == "https" || url.scheme == "http" else {
             throw GitError("https:// 로 시작하는 저장소 주소를 입력하세요.")
         }
-        var name = url.deletingPathExtension().lastPathComponent
-        if name.isEmpty { name = "vault" }
-
-        let vaults = try FileManager.default
-            .url(for: .documentDirectory, in: .userDomainMask, appropriateFor: nil, create: true)
-            .appending(path: "Vaults", directoryHint: .isDirectory)
-        try FileManager.default.createDirectory(at: vaults, withIntermediateDirectories: true)
-
-        var destination = vaults.appending(path: name, directoryHint: .isDirectory)
-        var suffix = 2
-        while FileManager.default.fileExists(atPath: destination.path) {
-            destination = vaults.appending(path: "\(name)-\(suffix)", directoryHint: .isDirectory)
-            suffix += 1
+        guard let vaults = VaultLibrary.vaultsDirectory(create: true) else {
+            throw GitError("문서 폴더를 찾지 못했습니다.")
         }
+        let existing = VaultLibrary.clonedFolders(in: vaults).map(\.lastPathComponent)
+        if let problem = VaultLibrary.nameProblem(name, existing: existing) { throw GitError(problem) }
+        let destination = vaults.appending(path: name.trimmingCharacters(in: .whitespacesAndNewlines), directoryHint: .isDirectory)
 
         let target = destination
         try await Task.detached(priority: .userInitiated) {
             do {
-                try LeafGit.clone(url: trimmed, to: target, credentials: credentials)
+                try LeafGit.clone(url: trimmed, to: target, credentials: credentials, progress: progress)
             } catch {
                 try? FileManager.default.removeItem(at: target)
                 throw error

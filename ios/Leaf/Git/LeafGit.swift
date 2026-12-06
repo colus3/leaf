@@ -11,20 +11,128 @@ enum LeafGit {
 
     // MARK: - clone
 
-    static func clone(url: String, to directory: URL, credentials: GitCredentials?) throws {
+    /// - progress: 받은 객체 수·바이트, 파일 풀기 진행을 알리고, `cancel()`하면 받기를 멈춘다(`.cancelled`).
+    ///   만들다 만 폴더는 호출한 쪽이 지운다.
+    static func clone(url: String, to directory: URL, credentials: GitCredentials?, progress: GitProgress? = nil) throws {
         _ = initialized
-        let auth = AuthContext(credentials)
+        let auth = AuthContext(credentials, progress: progress)
         var options = git_clone_options()
         try check(git_clone_options_init(&options, UInt32(GIT_CLONE_OPTIONS_VERSION)))
         options.fetch_opts.callbacks.credentials = credentialCallback
+        if progress != nil {
+            options.fetch_opts.callbacks.transfer_progress = transferProgressCallback
+            options.checkout_opts.progress_cb = checkoutProgressCallback
+        }
+        progress?.report(.connecting)
 
         var repo: OpaquePointer?
         let code = withExtendedLifetime(auth) {
-            options.fetch_opts.callbacks.payload = Unmanaged.passUnretained(auth).toOpaque()
+            let payload = Unmanaged.passUnretained(auth).toOpaque()
+            options.fetch_opts.callbacks.payload = payload
+            options.checkout_opts.progress_payload = payload
             return git_clone(&repo, url, directory.path, &options)
         }
         if let repo { git_repository_free(repo) }
         try check(code, auth: auth)
+        // 파일 풀기 중에는 멈출 수 없으므로 끝난 뒤 확인한다.
+        if progress?.isCancelled == true { throw GitError.cancelled }
+    }
+
+    // MARK: - fetch, 원격 주소
+
+    /// origin 에서 받아 원격 추적 브랜치를 갱신한다. prune 이면 원격에 없는 추적 브랜치를 지운다.
+    static func fetch(at directory: URL, credentials: GitCredentials?, prune: Bool = false) throws {
+        let repo = try open(directory)
+        defer { git_repository_free(repo) }
+        let auth = AuthContext(credentials)
+        var remote: OpaquePointer?
+        try check(git_remote_lookup(&remote, repo, "origin"), message: "origin 원격 저장소가 없습니다.")
+        defer { git_remote_free(remote) }
+        var options = git_fetch_options()
+        try check(git_fetch_options_init(&options, UInt32(GIT_FETCH_OPTIONS_VERSION)))
+        options.callbacks.credentials = credentialCallback
+        if prune { options.prune = GIT_FETCH_PRUNE }
+        let code = withExtendedLifetime(auth) {
+            options.callbacks.payload = Unmanaged.passUnretained(auth).toOpaque()
+            return git_remote_fetch(remote, nil, &options, nil)
+        }
+        try check(code, auth: auth)
+    }
+
+    /// 새 원격 주소를 origin 으로 바꾸기 전에 확인한다: 주소에서 브랜치를 받아 보고(작업 트리·ref 는 건드리지 않음),
+    /// 지금 HEAD 와 공통 조상이 있는지 본다. 받지 못하면 오류(인증·네트워크 등)를 던진다.
+    static func probeRemote(at directory: URL, url: String, credentials: GitCredentials?) throws -> RemoteProbe {
+        let repo = try open(directory)
+        defer { git_repository_free(repo) }
+        let auth = AuthContext(credentials)
+        var remote: OpaquePointer?
+        try check(git_remote_create_anonymous(&remote, repo, url), message: "원격 주소를 알아볼 수 없습니다.")
+        defer { git_remote_free(remote) }
+        var options = git_fetch_options()
+        try check(git_fetch_options_init(&options, UInt32(GIT_FETCH_OPTIONS_VERSION)))
+        options.callbacks.credentials = credentialCallback
+
+        let refspec = strdup("+refs/heads/*:refs/leaf-probe/*")
+        defer { free(refspec) }
+        var specs: [UnsafeMutablePointer<CChar>?] = [refspec]
+        let code = specs.withUnsafeMutableBufferPointer { buffer in
+            var array = git_strarray(strings: buffer.baseAddress, count: 1)
+            return withExtendedLifetime(auth) {
+                options.callbacks.payload = Unmanaged.passUnretained(auth).toOpaque()
+                // download 는 객체만 받고 ref 는 쓰지 않는다.
+                return git_remote_download(remote, &array, &options)
+            }
+        }
+        try check(code, auth: auth)
+
+        var heads: UnsafeMutablePointer<UnsafePointer<git_remote_head>?>?
+        var count = 0
+        try check(git_remote_ls(&heads, &count, remote))
+        var branchOIDs: [git_oid] = []
+        var defaultBranch: String?
+        for index in 0..<count {
+            guard let head = heads?[index]?.pointee, let namePointer = head.name else { continue }
+            let name = String(cString: namePointer)
+            if name == "HEAD", let target = head.symref_target {
+                defaultBranch = String(cString: target).replacingOccurrences(of: "refs/heads/", with: "")
+            }
+            if name.hasPrefix("refs/heads/") { branchOIDs.append(head.oid) }
+        }
+        git_remote_disconnect(remote)
+
+        var probe = RemoteProbe(branchCount: branchOIDs.count, defaultBranch: defaultBranch, sharesHistory: nil)
+        var headRef: OpaquePointer?
+        guard git_repository_head(&headRef, repo) == 0, let headRef else { return probe } // 로컬 커밋 없음
+        defer { git_reference_free(headRef) }
+        guard var local = git_reference_target(headRef)?.pointee, !branchOIDs.isEmpty else { return probe }
+        var shares = false
+        for var oid in branchOIDs {
+            var base = git_oid()
+            if git_merge_base(&base, repo, &local, &oid) == 0 { shares = true; break }
+        }
+        probe.sharesHistory = shares
+        return probe
+    }
+
+    /// origin 주소를 바꾼다. origin 이 없으면 만든다.
+    static func setRemoteURL(at directory: URL, url: String) throws {
+        let repo = try open(directory)
+        defer { git_repository_free(repo) }
+        var remote: OpaquePointer?
+        if git_remote_lookup(&remote, repo, "origin") == 0 {
+            git_remote_free(remote)
+            try check(git_remote_set_url(repo, "origin", url), message: "원격 주소를 바꾸지 못했습니다.")
+        } else {
+            try check(git_remote_create(&remote, repo, "origin", url), message: "원격을 만들지 못했습니다.")
+            git_remote_free(remote)
+        }
+    }
+
+    /// push 하지 않은 커밋 수. 원격 추적 브랜치가 없으면(첫 push 전) 모든 커밋. 커밋이 없으면 0.
+    static func unpushedCount(at directory: URL) throws -> Int {
+        let status = try status(at: directory)
+        if let ahead = status.ahead { return ahead }
+        return (try? commitCount(at: directory)) ?? 0
     }
 
     /// 테스트용: 빈 bare 저장소를 만든다.
@@ -445,7 +553,7 @@ enum LeafGit {
 
     // MARK: - 내부 도우미
 
-    private static func commitCount(at directory: URL) throws -> Int {
+    static func commitCount(at directory: URL) throws -> Int {
         let repo = try open(directory)
         defer { git_repository_free(repo) }
         var walker: OpaquePointer?
@@ -512,6 +620,7 @@ enum LeafGit {
 
     private static func check(_ code: Int32, message: String? = nil, auth: AuthContext? = nil) throws {
         guard code < 0 else { return }
+        if auth?.progress?.isCancelled == true { throw GitError.cancelled }
         let raw = lastErrorMessage()
         let detail = cleanErrorDetail(raw)
         let lower = raw.lowercased()
@@ -548,8 +657,12 @@ private final class AuthContext: @unchecked Sendable {
     /// push 때 원격이 거절한 ref의 사유
     var rejection: String?
 
-    init(_ credentials: GitCredentials?) {
+    /// clone 진행 알림·취소
+    let progress: GitProgress?
+
+    init(_ credentials: GitCredentials?, progress: GitProgress? = nil) {
         self.credentials = (credentials?.isEmpty ?? true) ? nil : credentials
+        self.progress = progress
     }
 
     var hasCredentials: Bool { credentials != nil }
@@ -558,6 +671,7 @@ private final class AuthContext: @unchecked Sendable {
 private let credentialCallback: git_credential_acquire_cb = { out, _, usernameFromURL, _, payload in
     guard let payload else { return GIT_PASSTHROUGH.rawValue }
     let context = Unmanaged<AuthContext>.fromOpaque(payload).takeUnretainedValue()
+    if context.progress?.isCancelled == true { return GIT_EUSER.rawValue }
     context.attempts += 1
     guard context.attempts == 1, let credentials = context.credentials else {
         return GIT_EAUTH.rawValue
@@ -574,4 +688,27 @@ private let pushUpdateCallback: git_push_update_reference_cb = { _, status, payl
         context.rejection = String(cString: status)
     }
     return 0
+}
+
+/// 객체 받기 진행. 0 이 아닌 값을 돌려주면 libgit2 가 받기를 멈춘다(취소).
+private let transferProgressCallback: git_indexer_progress_cb = { stats, payload in
+    guard let stats, let payload else { return 0 }
+    let context = Unmanaged<AuthContext>.fromOpaque(payload).takeUnretainedValue()
+    guard let progress = context.progress else { return 0 }
+    if progress.isCancelled { return GIT_EUSER.rawValue }
+    let s = stats.pointee
+    if s.total_objects > 0, s.received_objects >= s.total_objects, s.total_deltas > 0 {
+        progress.report(.resolving(done: Int(s.indexed_deltas), total: Int(s.total_deltas)))
+    } else {
+        progress.report(.receiving(received: Int(s.received_objects), total: Int(s.total_objects), bytes: Int(s.received_bytes)))
+    }
+    return 0
+}
+
+/// 작업 트리에 파일을 풀어 놓는 진행 (멈출 수는 없다)
+private let checkoutProgressCallback: git_checkout_progress_cb = { _, completed, total, payload in
+    guard let payload else { return }
+    let context = Unmanaged<AuthContext>.fromOpaque(payload).takeUnretainedValue()
+    guard total > 0 else { return }
+    context.progress?.report(.checkingOut(done: completed, total: total))
 }

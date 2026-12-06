@@ -17,6 +17,8 @@ final class Workspace {
     /// 값이 바뀌면 열린 문서를 다시 렌더링한다.
     private(set) var reloadToken = 0
     var isImporterPresented = false
+    /// 볼트 목록(전환·관리) 시트
+    var isVaultListPresented = false
     var isSyncPresented = false
     var isBacklinksPresented = false
     /// iPhone 하단 탭의 검색: 사이드바로 가서 검색창을 연다.
@@ -74,6 +76,7 @@ final class Workspace {
         // 개발용: `-LeafReset YES`면 저장된 볼트와 복제한 볼트(Documents/Vaults)를 지우고 빈 상태로 시작한다.
         if UserDefaults.standard.bool(forKey: "LeafReset") {
             UserDefaults.standard.removeObject(forKey: Self.bookmarkKey)
+            UserDefaults.standard.removeObject(forKey: VaultLibrary.rememberedKey)
             if let docs = try? FileManager.default.url(for: .documentDirectory, in: .userDomainMask, appropriateFor: nil, create: false) {
                 try? FileManager.default.removeItem(at: docs.appending(path: "Vaults"))
             }
@@ -81,7 +84,7 @@ final class Workspace {
         }
         // 개발용: `-LeafOpenVault <경로>` 실행 인자로 폴더를 바로 연다.
         if let path = UserDefaults.standard.string(forKey: "LeafOpenVault") {
-            open(folder: URL(filePath: path, directoryHint: .isDirectory))
+            open(folder: URL(filePath: path, directoryHint: .isDirectory), remember: false)
             // 화면 점검용: -LeafOpenDoc <상대경로>, -LeafEdit YES, -LeafShowSync YES, -LeafShowBacklinks YES
             let defaults = UserDefaults.standard
             debugDocument = defaults.string(forKey: "LeafOpenDoc")
@@ -97,20 +100,122 @@ final class Workspace {
 
     // MARK: - 볼트 열기
 
-    func open(folder url: URL) {
+    /// - remember: 폴더 열기로 연 볼트(Documents/Vaults 밖)를 볼트 목록에 기억한다.
+    func open(folder url: URL, remember: Bool = true) {
         stopAccessing()
         if url.startAccessingSecurityScopedResource() {
             scopedURL = url
         }
         // /private/var ↔ /var 같은 표기 차이로 경로 비교가 어긋나지 않게 항상 standardized 형태를 쓴다.
-        rootURL = url.resolvingSymlinksInPath().standardizedFileURL
+        rootURL = VaultLibrary.canonical(url)
         selection = nil
         fragment = nil
+        isEditing = false
+        untouchedNewDocument = nil
         backStack.removeAll()
         forwardStack.removeAll()
         saveBookmark(for: url)
+        if remember, !VaultLibrary.isCloned(url, vaultsDirectory: VaultLibrary.vaultsDirectory()) {
+            VaultLibrary.remember(url)
+        }
         sync.attach(root: rootURL)
         rescan(selectHome: true)
+    }
+
+    // MARK: - 볼트 전환·관리
+
+    /// 다른 볼트로 바꾼다. 편집 중이면 먼저 저장하게 한 뒤 바꾼다 (저장은 지금 볼트 안에서만 된다).
+    func switchVault(to url: URL) {
+        if let root = rootURL, VaultLibrary.samePath(root, url) { return }
+        guard isEditing else {
+            open(folder: url)
+            return
+        }
+        requestSave()
+        isEditing = false
+        Task {
+            try? await Task.sleep(for: .milliseconds(150))
+            open(folder: url)
+        }
+    }
+
+    /// 열린 볼트를 닫고 빈 상태로 돌아간다.
+    func closeVault() {
+        watcher.stop()
+        stopAccessing()
+        rootURL = nil
+        tree = []
+        files = []
+        selection = nil
+        fragment = nil
+        isEditing = false
+        untouchedNewDocument = nil
+        backStack.removeAll()
+        forwardStack.removeAll()
+        linkIndex = [:]
+        texts = [:]
+        aliasNames = []
+        backlinks = [:]
+        pagePaths = []
+        homeURL = nil
+        logURL = nil
+        UserDefaults.standard.removeObject(forKey: Self.bookmarkKey)
+        sync.attach(root: nil)
+        reloadToken += 1
+    }
+
+    func isCurrent(_ entry: VaultEntry) -> Bool {
+        rootURL.map { VaultLibrary.samePath($0, entry.url) } ?? false
+    }
+
+    /// 지금 볼트에 git 작업이 돌고 있으면 폴더를 옮기거나 지우지 않는다.
+    private func ensureIdle(_ entry: VaultEntry) throws {
+        if isCurrent(entry), sync.isBusy || sync.isAutoRunning {
+            throw GitError("동기화가 끝난 뒤 다시 시도하세요.")
+        }
+    }
+
+    /// 복제한 볼트의 폴더 이름을 바꾼다. 열려 있던 볼트면 새 이름으로 다시 연다.
+    func renameVault(_ entry: VaultEntry, to newName: String, existing: [String]) throws {
+        guard entry.origin == .cloned else { return }
+        let name = newName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard name != entry.name else { return }
+        // 대소문자만 바꾸는 경우는 자기 자신과 겹쳐도 된다.
+        let others = existing.filter { $0.lowercased() != entry.name.lowercased() }
+        if let problem = VaultLibrary.nameProblem(name, existing: others) { throw GitError(problem) }
+        try ensureIdle(entry)
+        let wasCurrent = isCurrent(entry)
+        if wasCurrent { closeVault() }
+        let destination = entry.url.deletingLastPathComponent().appending(path: name, directoryHint: .isDirectory)
+        do {
+            try FileManager.default.moveItem(at: entry.url, to: destination)
+        } catch {
+            if wasCurrent { open(folder: entry.url) }
+            throw GitError("이름을 바꾸지 못했습니다: \(error.localizedDescription)")
+        }
+        SyncModel.moveSettings(from: VaultLibrary.canonical(entry.url), to: VaultLibrary.canonical(destination))
+        if wasCurrent { open(folder: destination) }
+    }
+
+    /// 복제한 볼트는 폴더를 지우고, 폴더 열기로 연 볼트는 목록에서만 뺀다.
+    /// 지금 볼트였으면 남은 볼트 중 첫 번째를 열고, 없으면 빈 상태로 둔다.
+    func removeVault(_ entry: VaultEntry, next: URL?) throws {
+        try ensureIdle(entry)
+        let wasCurrent = isCurrent(entry)
+        if wasCurrent { closeVault() }
+        switch entry.origin {
+        case .cloned:
+            do {
+                try FileManager.default.removeItem(at: entry.url)
+            } catch {
+                if wasCurrent { open(folder: entry.url) }
+                throw GitError("볼트를 지우지 못했습니다: \(error.localizedDescription)")
+            }
+            SyncModel.moveSettings(from: VaultLibrary.canonical(entry.url), to: nil)
+        case .opened:
+            VaultLibrary.forget(entry.url)
+        }
+        if wasCurrent, let next { open(folder: next) }
     }
 
     /// 볼트를 다시 훑어 트리·인덱스를 갱신한다.

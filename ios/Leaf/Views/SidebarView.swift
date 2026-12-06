@@ -19,6 +19,7 @@ struct SidebarView: View {
         )
         List(selection: selection) {
             if query.isEmpty {
+                Section {} header: { vaultTitle }
                 if workspace.homeURL != nil || workspace.logURL != nil {
                     Section {
                         if let home = workspace.homeURL { pinnedRow("홈", systemImage: "house", url: home) }
@@ -63,11 +64,42 @@ struct SidebarView: View {
             }.value
         }
         .navigationTitle(workspace.rootURL?.lastPathComponent ?? "Leaf")
+        #if os(iOS)
+        // 큰 제목은 목록 맨 위의 볼트 이름 버튼(vaultTitle)이 대신한다.
+        // toolbar .largeTitle 자리의 뷰는 눌리지 않아서(iOS 26) 목록 안에 둔다. 막대의 작은 제목은 숨긴다.
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbar { ToolbarItem(placement: .principal) { Color.clear.frame(width: 1, height: 1) } }
+        #endif
         .overlay {
             if !query.isEmpty, searchResults.isEmpty, contentHits.isEmpty {
                 ContentUnavailableView.search(text: query)
             }
         }
+    }
+
+    /// 사이드바 맨 위의 볼트 이름(큰 제목). 누르면 볼트 목록이 열린다.
+    private var vaultTitle: some View {
+        Button {
+            workspace.isVaultListPresented = true
+        } label: {
+            HStack(alignment: .firstTextBaseline, spacing: LeafSpace.sm) {
+                Text(workspace.rootURL?.lastPathComponent ?? "Leaf")
+                    .font(.largeTitle.bold())
+                    .foregroundStyle(LeafColor.fg)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                Image(systemName: "chevron.down")
+                    .font(.title3.weight(.semibold))
+                    .foregroundStyle(LeafColor.muted)
+                Spacer(minLength: 0)
+            }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .textCase(nil)
+        .listRowInsets(EdgeInsets(top: 0, leading: LeafSpace.xs, bottom: LeafSpace.sm, trailing: 0))
+        .accessibilityIdentifier("vault-switcher")
+        .accessibilityHint("볼트 목록을 엽니다")
     }
 
     /// 폴더 선택은 무시하고, 파일 선택만 탐색으로 연결한다.
@@ -243,3 +275,4 @@ struct SyncStatusBar: View {
         return (LeafColor.green, "동기화됨")
     }
 }
+

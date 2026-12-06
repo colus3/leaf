@@ -15,6 +15,8 @@ struct GitError: Error, LocalizedError, Sendable {
         case noUpstream
         /// 커밋 안 된 로컬 변경이 pull로 바뀔 파일과 겹침
         case localChanges
+        /// 사용자가 취소함 (clone)
+        case cancelled
     }
 
     let kind: Kind
@@ -23,6 +25,8 @@ struct GitError: Error, LocalizedError, Sendable {
     let files: [String]
 
     var errorDescription: String? { message }
+
+    static let cancelled = GitError("취소했습니다.", kind: .cancelled)
 
     init(_ message: String, kind: Kind = .generic, files: [String] = []) {
         self.message = message
@@ -91,4 +95,13 @@ struct GitSyncOutcome: Sendable, Equatable {
     /// 올린 커밋 수 (merge 커밋 포함)
     var pushedCommits = 0
     var merged = false
+}
+
+/// 새 원격 주소를 확인한 결과 (`LeafGit.probeRemote`)
+struct RemoteProbe: Sendable, Equatable {
+    /// 원격의 브랜치 수 (0 이면 빈 저장소)
+    var branchCount: Int
+    var defaultBranch: String?
+    /// 지금 기록과 공통 조상이 있는가. 로컬 커밋이 없거나 원격이 비었으면 nil (판단할 것이 없음)
+    var sharesHistory: Bool?
 }

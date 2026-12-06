@@ -119,6 +119,26 @@ final class ScreenTests: XCTestCase {
         shot("\(isPad ? "pad" : "phone")-sidebar")
     }
 
+    /// 사이드바의 볼트 이름(큰 제목)을 누르면 볼트 목록이 열리고, 현재 볼트에 체크가 있다.
+    func testVaultListFromTitle() throws {
+        try launch()
+        if !isPad {
+            app.navigationBars.buttons.firstMatch.tap()
+            sleep(1)
+        }
+        if isPad, !app.staticTexts["wiki"].exists {
+            app.navigationBars.buttons.firstMatch.tap()
+        }
+        shot("\(isPad ? "pad" : "phone")-sidebar-title")
+        let title = app.buttons["vault-switcher"].firstMatch
+        XCTAssertTrue(title.waitForExistence(timeout: 5))
+        title.tap()
+        XCTAssertTrue(app.buttons["vaults-clone"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.buttons["vaults-open-folder"].exists)
+        sleep(1)
+        shot("\(isPad ? "pad" : "phone")-vault-list")
+    }
+
     func testEditToolbarWithKeyboard() throws {
         try launch()
         guard !isPad else { throw XCTSkip("iPhone 전용") }

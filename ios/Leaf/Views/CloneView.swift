@@ -8,10 +8,19 @@ struct CloneView: View {
     @Environment(ConnectionStore.self) private var store
     @Environment(\.dismiss) private var dismiss
     @Environment(\.openURL) private var openURL
+    /// 복제한 볼트를 연 뒤 부른다 (볼트 목록에서 열었을 때 목록도 닫으려고)
+    var onCloned: (() -> Void)? = nil
     @State private var urlString = ""
     @State private var username = ""
     @State private var token = ""
     @State private var isCloning = false
+    /// 진행 표시·취소 (복제 중에만 있음)
+    @State private var cloneProgress: CloneProgressModel?
+    /// 같은 이름의 볼트가 있을 때 새 이름을 묻는다
+    @State private var isNameAlertShown = false
+    @State private var newName = ""
+    @State private var pendingAddress = ""
+    @State private var cancelledNotice = false
     @State private var errorMessage: String?
     @State private var errorKind: GitError.Kind?
     /// 주소를 https로 바꿨을 때 알려 주는 한 줄
@@ -84,8 +93,10 @@ struct CloneView: View {
                         }
                     }
                 }
-                if isCloning {
-                    Section { HStack { ProgressView(); Text("복제 중…").foregroundStyle(.secondary) } }
+                if isCloning, let cloneProgress {
+                    progressSection(cloneProgress)
+                } else if cancelledNotice {
+                    Section { Text("복제를 취소했습니다.").foregroundStyle(LeafColor.muted) }
                 }
             }
             #if DEBUG
@@ -101,10 +112,25 @@ struct CloneView: View {
             .navigationBarTitleDisplayMode(.inline)
             #endif
             .toolbar {
-                ToolbarItem(placement: .cancellationAction) { Button("취소") { dismiss() }.disabled(isCloning) }
+                ToolbarItem(placement: .cancellationAction) {
+                    // 복제 중에는 복제를 멈춘다 (만들다 만 폴더는 지운다).
+                    Button("취소") { if isCloning { cloneProgress?.cancel() } else { dismiss() } }
+                        .disabled(cloneProgress?.isCancelling == true)
+                }
                 ToolbarItem(placement: .confirmationAction) {
                     Button("복제") { clone() }.disabled(isCloning || !canClone)
                 }
+            }
+            .alert("같은 이름의 볼트가 있습니다", isPresented: $isNameAlertShown) {
+                TextField("볼트 이름", text: $newName)
+                    .autocorrectionDisabled()
+                    #if os(iOS)
+                    .textInputAutocapitalization(.never)
+                    #endif
+                Button("새 이름으로 복제") { startClone(address: pendingAddress, name: newName) }
+                Button("취소", role: .cancel) {}
+            } message: {
+                Text("‘\(VaultLibrary.defaultName(forRemote: pendingAddress))’ 볼트가 이미 있습니다. 다른 이름으로 복제합니다.")
             }
             .task(id: urlString) { await normalizeAfterPause() }
             .task(id: listConnection?.id) { await loadRepos() }
@@ -386,11 +412,58 @@ struct CloneView: View {
         }
     }
 
+    // MARK: - 진행 표시
+
+    private func progressSection(_ model: CloneProgressModel) -> some View {
+        Section {
+            VStack(alignment: .leading, spacing: LeafSpace.sm) {
+                if let fraction = model.phase.fraction {
+                    ProgressView(value: fraction)
+                } else {
+                    ProgressView()
+                }
+                Text(model.isCancelling ? "취소하는 중…" : model.phase.text)
+                    .font(.callout.monospacedDigit())
+                    .foregroundStyle(.secondary)
+                    .accessibilityIdentifier("clone-progress")
+            }
+            Button("복제 취소", role: .destructive) { model.cancel() }
+                .disabled(model.isCancelling)
+        } header: {
+            Text("복제 중")
+        }
+    }
+
+    // MARK: - 복제
+
+    /// 같은 이름의 볼트가 이미 있으면 바로 `-2`를 붙이지 않고 새 이름을 묻는다.
     private func clone() {
+        let address = GitRemote.normalize(urlString)
+        let name = VaultLibrary.defaultName(forRemote: address)
+        let existing = VaultLibrary.clonedFolders(in: VaultLibrary.vaultsDirectory()).map(\.lastPathComponent)
+        if VaultLibrary.nameProblem(name, existing: existing) != nil {
+            pendingAddress = address
+            newName = VaultLibrary.nextAvailableName(name, existing: existing)
+            isNameAlertShown = true
+            return
+        }
+        startClone(address: address, name: name)
+    }
+
+    private func startClone(address: String, name: String) {
+        let existing = VaultLibrary.clonedFolders(in: VaultLibrary.vaultsDirectory()).map(\.lastPathComponent)
+        if let problem = VaultLibrary.nameProblem(name, existing: existing) {
+            errorMessage = problem
+            errorKind = nil
+            return
+        }
         isCloning = true
+        cancelledNotice = false
         errorMessage = nil
         errorKind = nil
-        let address = GitRemote.normalize(urlString)
+        let progressModel = CloneProgressModel()
+        cloneProgress = progressModel
+        let progress: GitProgress = progressModel.progress
         let host = provider.host
         let connection = activeConnection
         let typed = GitCredentials(username: username, token: token)
@@ -406,7 +479,9 @@ struct CloneView: View {
                 } else {
                     credentials = typed
                 }
-                let folder = try await SyncModel.clone(urlString: address, credentials: credentials)
+                try Task.checkCancellation()
+                if progress.isCancelled { throw GitError.cancelled }
+                let folder = try await SyncModel.clone(urlString: address, name: name, credentials: credentials, progress: progress)
                 // 이 저장소에 쓸 연결을 기억한다 (같은 호스트에 계정이 여럿일 때 동기화가 같은 계정을 쓰도록)
                 var usedID = connection?.id
                 if connection == nil, !typed.isEmpty, !host.isEmpty {
@@ -414,12 +489,19 @@ struct CloneView: View {
                 }
                 if let usedID { try? LeafGit.setRepoConnection(at: folder, id: usedID) }
                 workspace.open(folder: folder)
+                cloneProgress = nil
                 dismiss()
+                onCloned?()
             } catch {
                 let gitError = error as? GitError
+                cloneProgress = nil
+                isCloning = false
+                if gitError?.kind == .cancelled {
+                    cancelledNotice = true
+                    return
+                }
                 errorMessage = gitError?.message ?? error.localizedDescription
                 errorKind = gitError?.kind
-                isCloning = false
             }
         }
     }
@@ -436,5 +518,25 @@ struct CloneView: View {
         }
         let c = ServiceAuth.offlineTokenConnection(service: service, host: host, username: credentials.username)
         return store.add(ConnectResult(connection: c, tokens: GitTokenSet(accessToken: credentials.token))).id
+    }
+}
+
+/// 복제 진행 상황을 화면에 보이는 모델. libgit2 콜백(작업 스레드)은 `GitProgress`가 걸러서 넘긴다.
+@MainActor
+@Observable
+final class CloneProgressModel {
+    private(set) var phase: GitProgress.Phase = .connecting
+    private(set) var isCancelling = false
+    @ObservationIgnored private(set) var progress: GitProgress!
+
+    init() {
+        progress = GitProgress { [weak self] phase in
+            Task { @MainActor in self?.phase = phase }
+        }
+    }
+
+    func cancel() {
+        isCancelling = true
+        progress.cancel()
     }
 }

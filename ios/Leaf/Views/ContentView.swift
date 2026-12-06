@@ -30,6 +30,8 @@ struct ContentView: View {
                         Button("폴더 열기") { workspace.isImporterPresented = true }
                             .buttonStyle(.borderedProminent)
                         Button("저장소 복제") { isCloneShown = true }
+                        Button("볼트 목록") { workspace.isVaultListPresented = true }
+                            .accessibilityIdentifier("empty-vault-list")
                     }
                 } else {
                     SidebarView()
@@ -129,6 +131,7 @@ struct ContentView: View {
         }
         .animation(.default, value: workspace.sync.toast)
         .sheet(isPresented: $isCloneShown) { CloneView().tint(LeafColor.accent) }
+        .sheet(isPresented: $workspace.isVaultListPresented) { VaultListView().tint(LeafColor.accent) }
         .sheet(isPresented: $isSettingsShown) { SettingsView().tint(LeafColor.accent) }
         .sheet(isPresented: $isSearchSheetShown) { SearchView().tint(LeafColor.accent) }
         .sheet(isPresented: $workspace.isSyncPresented) { SyncView().tint(LeafColor.accent) }
@@ -169,7 +172,7 @@ struct ContentView: View {
         }
         .fileImporter(isPresented: $workspace.isImporterPresented, allowedContentTypes: [.folder]) { result in
             if case .success(let url) = result {
-                workspace.open(folder: url)
+                workspace.switchVault(to: url)
             }
         }
         .alert(

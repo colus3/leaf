@@ -53,9 +53,15 @@ struct SyncView: View {
         let sync = workspace.sync
         return Section("상태") {
             LabeledContent("브랜치", value: status.branch)
-            if let remote = status.remoteURL {
-                LabeledContent("원격") { Text(remote).font(.caption).lineLimit(1).truncationMode(.middle) }
+            NavigationLink {
+                RemoteChangeView()
+            } label: {
+                LabeledContent("원격") {
+                    Text(status.remoteURL ?? "없음 — 눌러서 추가").font(.caption).lineLimit(1).truncationMode(.middle)
+                }
             }
+            .disabled(sync.isBusy)
+            .accessibilityIdentifier("remote-change")
             if let ahead = status.ahead, let behind = status.behind {
                 LabeledContent("원격과 비교", value: "↑\(ahead)  ↓\(behind)")
             }

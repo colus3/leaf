@@ -103,6 +103,29 @@ struct ConnectionDetailView: View {
 
     private var record: ConnectionRecord? { store.record(id: connection.id) }
 
+    /// 갱신 토큰이 있으면 "자동 갱신"(남은 시간은 작은 회색), 다시 연결해야 하면 빨간 "다시 연결 필요"
+    @ViewBuilder
+    private func tokenExpiryLabel(_ state: TokenExpiryState) -> some View {
+        switch state {
+        case .autoRefresh(let remaining):
+            VStack(alignment: .trailing, spacing: 1) {
+                Text("자동 갱신")
+                if let remaining {
+                    Text(remaining).font(.caption2).foregroundStyle(LeafColor.muted)
+                }
+            }
+        case .expiresIn(let remaining):
+            Text(remaining)
+        case .reconnect(let detail):
+            VStack(alignment: .trailing, spacing: 1) {
+                Text("다시 연결 필요").foregroundStyle(LeafColor.red)
+                if let detail {
+                    Text(detail).font(.caption2).foregroundStyle(LeafColor.muted)
+                }
+            }
+        }
+    }
+
     var body: some View {
         let c = record?.connection ?? connection
         Form {
@@ -113,11 +136,16 @@ struct ConnectionDetailView: View {
                 if let name = c.displayName { LabeledContent("이름", value: name) }
                 LabeledContent("방식", value: c.method == .oauth ? "브라우저 승인" : "토큰")
                 LabeledContent("git 사용자명", value: c.gitUsername)
-                if let exp = record?.tokens.expiresAt {
+                if let tokens = record?.tokens, tokens.expiresAt != nil || store.needsReconnect(c.id) {
                     LabeledContent("토큰 만료") {
                         // Text(style: .relative)는 기기 언어를 따라 "1 hr, 58 min"처럼 나올 수 있어 직접 한국어로 만든다.
                         TimelineView(.periodic(from: .now, by: 30)) { context in
-                            Text(TokenExpiryText.string(until: Date(timeIntervalSince1970: TimeInterval(exp)), now: context.date))
+                            tokenExpiryLabel(TokenExpiryText.state(
+                                tokens: tokens,
+                                canRefresh: c.clientID != nil,
+                                refreshFailed: store.needsReconnect(c.id),
+                                now: context.date
+                            ))
                         }
                     }
                 }
@@ -176,8 +204,36 @@ struct ConnectionDetailView: View {
     }
 }
 
+/// 연결 상세의 "토큰 만료" 줄
+enum TokenExpiryState: Equatable {
+    /// 갱신 토큰으로 알아서 갱신한다. 값은 지금 access token 남은 시간("1시간 58분 후", 작게 보임)
+    case autoRefresh(String?)
+    /// 갱신할 수 없지만 아직 여유가 있다
+    case expiresIn(String)
+    /// 갱신이 실패했거나, 갱신할 수 없는데 만료가 가깝다. 값은 보조 설명("3시간 후 만료" 등)
+    case reconnect(String?)
+}
+
 /// 토큰 만료까지 남은 시간을 한국어로: "1시간 58분 후", "3일 2시간 후", "만료됨 (5분 전)"
 enum TokenExpiryText {
+    /// 갱신할 수 없는 토큰이 이 시간 안에 만료되면 미리 "다시 연결 필요"로 보인다.
+    static let warnWithin: TimeInterval = 3 * 86_400
+
+    static func state(tokens: GitTokenSet, canRefresh: Bool, refreshFailed: Bool, now: Date = Date()) -> TokenExpiryState {
+        let expiry = tokens.expiresAt.map { Date(timeIntervalSince1970: TimeInterval($0)) }
+        let remaining = expiry.map { string(until: $0, now: now) }
+        if refreshFailed { return .reconnect(remaining) }
+        let refreshExpired = tokens.refreshTokenExpiresAt.map { TimeInterval($0) <= now.timeIntervalSince1970 } ?? false
+        if canRefresh, tokens.refreshToken != nil, !refreshExpired {
+            return .autoRefresh(remaining)
+        }
+        guard let expiry, let remaining else { return .expiresIn("만료 없음") }
+        if expiry.timeIntervalSince(now) <= warnWithin {
+            return .reconnect(expiry <= now ? remaining : remaining + " 만료")
+        }
+        return .expiresIn(remaining)
+    }
+
     static func string(until expiry: Date, now: Date = Date()) -> String {
         let remaining = Int(expiry.timeIntervalSince(now).rounded(.down))
         if remaining <= 0 {
