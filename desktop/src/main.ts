@@ -69,7 +69,7 @@ const state = {
   gitBusy: "",
   remote: null as RemoteInfo | null,
   titles: new Map<string, string>(),
-  treeTitles: localStorage.getItem(TREE_TITLES_KEY) !== "0", // 트리에 파일명 대신 문서 제목을 표시
+  treeTitles: localStorage.getItem(TREE_TITLES_KEY) === "1", // 트리에 문서 제목 표시 (기본: 파일명)
   externalChange: false, // 편집 중인 파일이 바깥에서 바뀜
   selfWriteAt: 0,
   newDoc: null as { path: string; content: string } | null, // 방금 만든 문서 (아무것도 안 쓰고 취소하면 지운다)
