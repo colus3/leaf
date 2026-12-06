@@ -107,6 +107,14 @@ Rust 핵심 라이브러리 `leaf-core` (볼트 스캔, 위키링크, 검색, gi
 `push` 가 원격이 앞서 있어 거절되면 `rejected`(이전의 `conflict` 에서 바뀜).
 빈 원격: 원격에 현재 브랜치가 없으면 pull 은 `up_to_date` 로 건너뛰고 push 로 브랜치를 만들며 upstream 을 설정한다. 빈 저장소를 clone 하면 성공하고 로컬 브랜치는 `main`(HEAD 가 가리키는 아직 없는 브랜치). 커밋 없는 로컬에 원격이 이미 내용을 가지면 pull 이 원격 브랜치를 체크아웃한다(겹치는 untracked 파일은 `local_changes`).
 
+## clone 진행·원격 확인 (`git::clone_with_progress`, `fetch`, `check_remote`) — 2026-12-06
+
+- `clone_with_progress(url, dest, cred, &mut |p: CloneProgress| -> bool)`: `CloneProgress` 는 `Receiving{received_objects, total_objects, received_bytes}` → `Resolving{indexed_deltas, total_deltas}` → `Checkout{done, total}` (iOS `GitProgress` 와 같은 단계). JSON 은 `{"stage":"receiving", ...}`.
+  콜백이 false 면 취소 → `ErrorKind::Denied`, 만들던 폴더는 libgit2 가 지운다. Checkout 단계는 중단할 수 없어 반환값을 무시한다. 콜백이 매우 자주 불리므로 화면 갱신은 호출 쪽에서 조절한다.
+- `fetch(dir, cred)`: origin fetch 만(원격 추적 브랜치 갱신, 병합 없음). 에러는 Auth / Network / Git(404 등).
+- `check_remote(url, cred) -> RemoteCheck{empty, default_branch}`: 저장소 없이 ls-remote 수준으로 접근 확인. `empty` 는 원격 HEAD 가 브랜치를 가리키지 않을 때(새 빈 저장소).
+  (git2 0.20 의 `Remote::list()` 는 빈 저장소에서 abort 하므로 쓰지 않고 `default_branch()` 로 판단한다.)
+
 ## MCP 서버 (`mcp` 모듈, `leaf mcp`)
 
 사용법과 도구 목록은 `cli/README.md`. 구조:

@@ -3,7 +3,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { ask, open as pickFolder } from "@tauri-apps/plugin-dialog";
-import { openUrl } from "@tauri-apps/plugin-opener";
+import { openUrl, revealItemInDir } from "@tauri-apps/plugin-opener";
 import "../../design/tokens/tokens.css";
 import "./style.css";
 
@@ -24,9 +24,18 @@ interface ConnView {
   id: string; service: ServiceKind; host: string; login: string; display_name: string | null; avatar_url: string | null;
   method: "oauth" | "token"; git_username: string; client_id: string | null;
   revoke_url: string | null; can_list_repos: boolean; install_url: string | null; needs_reconnect: boolean;
+  /** 갱신 토큰이 있어 만료되어도 자동으로 갱신된다 */
+  auto_refresh: boolean;
 }
 interface ServiceInfo { service: ServiceKind; label: string; default_host: string | null; oauth: boolean; token_url: string | null; install_url: string | null }
 interface DeviceStart { flow_id: string; user_code: string; verification_uri: string; verification_uri_complete: string | null; expires_at: number }
+/** 볼트 목록 한 줄 (recent.rs) */
+interface VaultEntry { path: string; name: string; cloned: boolean; opened_at: number; exists: boolean; remote: string | null; ssh: boolean; account: string | null }
+/** core `CloneProgress` */
+type CloneProgress =
+  | { stage: "receiving"; received_objects: number; total_objects: number; received_bytes: number }
+  | { stage: "resolving"; indexed_deltas: number; total_deltas: number }
+  | { stage: "checkout"; done: number; total: number };
 interface RemoteRepo { full_name: string; owner: string; name: string; description: string | null; private: boolean; clone_url: string; default_branch: string | null; updated_at: string | null }
 
 const $ = <T extends HTMLElement>(id: string) => document.getElementById(id) as T;
@@ -74,7 +83,7 @@ const el = {
   btnEdit: $<HTMLButtonElement>("btn-edit"), btnSave: $<HTMLButtonElement>("btn-save"), btnCancel: $<HTMLButtonElement>("btn-cancel"),
   btnHome: $<HTMLButtonElement>("btn-home"), vaultName: $("vault-name"),
   gitLine: $("git-line"), gitText: $("git-text"),
-  btnTitles: $<HTMLButtonElement>("btn-titles"), banner: $("banner"),
+  vaultSwitch: $<HTMLButtonElement>("vault-switch"), banner: $("banner"),
   blHead: $("backlinks-head"), blList: $("backlinks-list"), bl: $("backlinks"),
 };
 
@@ -118,6 +127,7 @@ async function openVault(path: string) {
     state.expanded.clear();
     localStorage.setItem(LAST_VAULT_KEY, path);
     el.vaultName.textContent = info.name;
+    el.vaultSwitch.dataset.tip = info.root;
     el.btnHome.disabled = !info.home;
     el.viewer.hidden = true; el.empty.hidden = true;
     renderTree();
@@ -150,6 +160,124 @@ function showEmpty(message: string) {
 async function chooseFolder() {
   const picked = await pickFolder({ directory: true, multiple: false });
   if (typeof picked === "string") await openVault(picked);
+}
+
+// ---------------------------------------------------------------- 볼트 목록
+// 볼트 이름(▾)을 누르면 최근에 연 볼트와 복제한 볼트를 보여 준다. 목록은 앱 설정 폴더의 vaults.json (recent.rs).
+
+const IS_WINDOWS = navigator.userAgent.includes("Windows");
+const ICON_DOWNLOAD = '<svg viewBox="0 0 24 24"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><path d="m7 10 5 5 5-5"/><path d="M12 15V3"/></svg>';
+const ICON_FOLDER_PLUS = '<svg viewBox="0 0 24 24"><path d="M12 10v6"/><path d="M9 13h6"/><path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z"/></svg>';
+
+/** 화면 표시용 경로: 홈 폴더는 ~ 로 줄인다. */
+function shortPath(p: string): string {
+  const m = /^(\/Users\/[^/]+|\/home\/[^/]+|[A-Za-z]:\\Users\\[^\\]+)(.*)$/.exec(p);
+  return m ? `~${m[2]}` : p;
+}
+
+const popoverStack: (() => void)[] = [];
+
+/** 버튼 아래에 붙는 팝오버. 바깥을 누르거나 Esc를 누르면 닫힌다. */
+function popover(anchor: HTMLElement, cls: string, build: (box: HTMLElement, close: () => void) => void, onClose?: () => void) {
+  const scrim = document.createElement("div");
+  scrim.className = "popover-scrim";
+  const box = document.createElement("div");
+  box.className = `popover ${cls}`;
+  box.setAttribute("role", "menu");
+  let closed = false;
+  const close = () => {
+    if (closed) return; closed = true;
+    popoverStack.splice(popoverStack.indexOf(close), 1);
+    scrim.remove(); box.remove(); window.removeEventListener("keydown", onKey, true); onClose?.();
+  };
+  // 겹친 팝오버(줄 메뉴)는 맨 위 것만 Esc로 닫는다
+  const onKey = (e: KeyboardEvent) => { if (e.key === "Escape" && popoverStack[popoverStack.length - 1] === close) { e.stopPropagation(); close(); } };
+  popoverStack.push(close);
+  scrim.addEventListener("mousedown", close);
+  window.addEventListener("keydown", onKey, true);
+  document.body.append(scrim, box);
+  build(box, close);
+  const r = anchor.getBoundingClientRect();
+  box.style.top = `${r.bottom + 4}px`;
+  box.style.left = `${Math.max(8, Math.min(r.left, window.innerWidth - box.offsetWidth - 8))}px`;
+}
+
+async function openVaultMenu() {
+  let entries: VaultEntry[] = [];
+  try { entries = await invoke<VaultEntry[]>("vault_list"); } catch { /* 빈 목록 */ }
+  el.vaultSwitch.classList.add("open");
+  popover(el.vaultSwitch, "vault-menu", (box, close) => {
+    const render = () => {
+      box.textContent = "";
+      const head = document.createElement("div");
+      head.className = "head";
+      head.textContent = entries.length ? "볼트" : "아직 연 볼트가 없습니다";
+      box.append(head);
+      for (const v of entries) box.append(vaultItem(v, close, () => { entries = entries.filter((x) => x.path !== v.path); render(); }));
+      const sep = document.createElement("div");
+      sep.className = "sep";
+      const clone = menuItem(ICON_DOWNLOAD, "저장소 복제…", () => { close(); openCloneDialog(); });
+      const open = menuItem(ICON_FOLDER_PLUS, "폴더 열기…", () => { close(); void chooseFolder(); });
+      box.append(sep, clone, open);
+    };
+    render();
+  }, () => el.vaultSwitch.classList.remove("open"));
+}
+
+function menuItem(icon: string, label: string, onClick: () => void, cls = ""): HTMLButtonElement {
+  const b = document.createElement("button");
+  b.className = `menu-item ${cls}`.trim();
+  b.setAttribute("role", "menuitem");
+  b.innerHTML = icon;
+  b.append(label);
+  b.addEventListener("click", onClick);
+  return b;
+}
+
+function vaultItem(v: VaultEntry, closeMenu: () => void, removed: () => void): HTMLElement {
+  const current = state.vault?.root === v.path;
+  const item = document.createElement("div");
+  item.className = "vault-item" + (v.exists ? "" : " missing");
+  item.setAttribute("role", "menuitemradio");
+  item.setAttribute("aria-checked", String(current));
+  item.innerHTML = '<span class="check"></span><div class="body"><div class="t"></div><div class="s path"></div><div class="s remote"></div></div><button class="more" aria-label="더 보기">⋯</button>';
+  item.querySelector(".check")!.textContent = current ? "✓" : "";
+  const t = item.querySelector(".t")!;
+  t.textContent = v.name;
+  const badge = (text: string, cls = "") => { const b = document.createElement("span"); b.className = `badge ${cls}`.trim(); b.textContent = text; t.append(" ", b); };
+  if (!v.exists) badge("폴더 없음", "err");
+  else if (v.remote && v.ssh) badge("SSH");
+  else if (v.remote && !v.account) badge("계정 없음", "warn");
+  const pathEl = item.querySelector<HTMLElement>(".path")!;
+  pathEl.textContent = shortPath(v.path);
+  pathEl.title = v.path;
+  item.querySelector(".remote")!.textContent = v.remote ? (v.account ? `${v.remote} · ${v.account.split(" · ")[0]}` : v.remote) : "로컬 폴더";
+  item.addEventListener("click", async (e) => {
+    if ((e.target as HTMLElement).closest(".more")) return;
+    if (!v.exists) { toast("폴더를 찾을 수 없습니다. 옮겼거나 지웠다면 목록에서 제거하세요.", true); return; }
+    closeMenu();
+    if (current || !(await confirmDiscard())) return;
+    await openVault(v.path);
+  });
+  const more = item.querySelector<HTMLButtonElement>(".more")!;
+  more.addEventListener("click", (e) => {
+    e.stopPropagation();
+    more.classList.add("open");
+    popover(more, "context-menu", (box, close) => {
+      const reveal = menuItem("", IS_WINDOWS ? "탐색기에서 보기" : "Finder에서 보기", async () => {
+        close();
+        try { await revealItemInDir(v.path); } catch (err) { toast(errMsg(err), true); }
+      });
+      reveal.disabled = !v.exists;
+      const forget = menuItem("", "목록에서 제거", async () => {
+        close();
+        try { await invoke("vault_forget", { path: v.path }); removed(); } catch (err) { toast(errMsg(err), true); }
+      }, "danger");
+      forget.title = "폴더와 파일은 지우지 않습니다";
+      box.append(reveal, forget);
+    }, () => more.classList.remove("open"));
+  });
+  return item;
 }
 
 // ---------------------------------------------------------------- 트리
@@ -632,7 +760,8 @@ function dialog(build: (box: HTMLElement, close: () => void) => void, onClose?: 
   overlay.append(box);
   let closed = false;
   const close = () => { if (closed) return; closed = true; overlay.remove(); onClose?.(); };
-  overlay.addEventListener("mousedown", (e) => { if (e.target === overlay) close(); });
+  // 작업 중(box.dataset.busy)에는 바깥을 눌러도 닫지 않는다
+  overlay.addEventListener("mousedown", (e) => { if (e.target === overlay && !box.dataset.busy) close(); });
   document.body.append(overlay);
   build(box, close);
 }
@@ -670,7 +799,9 @@ function connName(c: ConnView): string { return c.display_name && c.display_name
 function connDetail(c: ConnView): string {
   const svc = SERVICE_LABEL[c.service];
   const def = conn.services.find((s) => s.service === c.service)?.default_host;
-  return `${svc}${c.host !== def ? ` · ${c.host}` : ""} · ${c.method === "oauth" ? "브라우저 승인" : "토큰"}`;
+  // 토큰 상태: 갱신 토큰이 있으면 "자동 갱신". 문제가 있을 때만 "다시 연결 필요" 배지(connRow)를 붙인다.
+  const auth = c.method === "oauth" ? "브라우저 승인" : "토큰";
+  return `${svc}${c.host !== def ? ` · ${c.host}` : ""} · ${auth}${c.auto_refresh && !c.needs_reconnect ? " · 자동 갱신" : ""}`;
 }
 
 /** 연결 한 줄 (아바타 + 이름 + 설명). 버튼은 호출하는 쪽이 붙인다. */
@@ -702,17 +833,29 @@ async function afterConnectionsChanged() {
   await loadVaultConn();
   if (auto.fail === "reconnect" && !conn.vault?.needs_reconnect) { auto.fail = ""; auto.failToasted = false; }
   renderGitLine();
+  renderSettingsDot();
 }
 
-/** 설정 → 연결된 서비스 */
-function openConnectionsDialog() {
+/** 다시 연결해야 하는 연결이 있으면 설정 버튼에 점을 표시한다. */
+function renderSettingsDot() {
+  $("settings-dot").hidden = !conn.list.some((c) => c.needs_reconnect);
+}
+
+/** 설정: 연결된 서비스 + 표시 옵션 (톱니 버튼) */
+function openSettingsDialog() {
   dialog((box, close) => {
+    box.classList.add("wide");
     const render = () => {
       box.innerHTML = `
-        <h3>연결된 서비스</h3>
-        <div class="muted" style="padding:0">git 서비스 계정을 연결하면 저장소 목록에서 골라 가져오고, 토큰을 따로 입력하지 않고 동기화할 수 있습니다. 연결하지 않아도 폴더 열기와 공개 저장소 가져오기는 그대로 됩니다.</div>
+        <h3>설정</h3>
+        <h4>연결된 서비스</h4>
+        <div class="muted" style="padding:0">git 서비스 계정을 연결하면 저장소 목록에서 골라 복제하고, 토큰을 따로 입력하지 않고 동기화할 수 있습니다. 연결하지 않아도 폴더 열기와 공개 저장소 복제는 그대로 됩니다.</div>
         <div class="conn-list"></div>
-        <div class="buttons"><button id="s-close">닫기</button><button id="s-add" class="primary">+ 연결</button></div>`;
+        <div><button id="s-add">+ 서비스 연결</button></div>
+        <h4>표시</h4>
+        <label class="check" style="justify-content:space-between">사이드바 트리에 표시할 이름
+          <span class="seg"><button id="s-titles">문서 제목</button><button id="s-files">파일명</button></span></label>
+        <div class="buttons"><button id="s-close" class="primary">닫기</button></div>`;
       const list = box.querySelector<HTMLElement>(".conn-list")!;
       if (!conn.list.length) list.innerHTML = '<div class="muted" style="padding:0">연결된 서비스가 없습니다.</div>';
       for (const c of conn.list) {
@@ -729,13 +872,25 @@ function openConnectionsDialog() {
         row.append(rm);
         list.append(row);
       }
+      const titles = box.querySelector<HTMLButtonElement>("#s-titles")!;
+      const files = box.querySelector<HTMLButtonElement>("#s-files")!;
+      const syncSeg = () => { titles.classList.toggle("on", state.treeTitles); files.classList.toggle("on", !state.treeTitles); };
+      const setTitles = (on: boolean) => {
+        state.treeTitles = on;
+        try { localStorage.setItem(TREE_TITLES_KEY, on ? "1" : "0"); } catch { /* 무시 */ }
+        syncSeg(); renderTree();
+      };
+      titles.addEventListener("click", () => setTitles(true));
+      files.addEventListener("click", () => setTitles(false));
+      syncSeg();
       box.querySelector("#s-close")!.addEventListener("click", close);
       box.querySelector("#s-add")!.addEventListener("click", async () => { if (await openConnectDialog()) render(); });
     };
-    void loadConnections().then(render);
+    void loadConnections().then(() => { renderSettingsDot(); if (box.isConnected) render(); });
     render();
   });
 }
+const openConnectionsDialog = openSettingsDialog;
 
 async function disconnect(c: ConnView): Promise<boolean> {
   if (!(await ask(`${connName(c)} (${connDetail(c)}) 연결을 이 기기에서 지웁니다. 이 계정으로 동기화하던 저장소는 다시 연결하거나 토큰을 입력해야 합니다.`, { title: "연결을 해제할까요?", okLabel: "연결 해제", cancelLabel: "취소", kind: "warning" }))) return false;
@@ -1149,6 +1304,7 @@ function openGitDialog() {
     const g = state.git!;
     box.innerHTML = `
       <h3>동기화 <span class="muted" style="padding:0"></span></h3>
+      <div class="remote-line" id="g-remote-line"><span class="u"></span><button id="g-remote">원격 주소 바꾸기…</button></div>
       <ul></ul>
       <label>커밋 메시지<input id="g-msg"></label>
       <label>커밋 작성자 이름<input id="g-author" placeholder="비우면 Leaf"></label>
@@ -1172,6 +1328,10 @@ function openGitDialog() {
         <button id="g-close">닫기</button>
       </div>`;
     box.querySelector("h3 span")!.textContent = g.branch ? `· ${g.branch}` : "";
+    const remoteLine = box.querySelector<HTMLElement>("#g-remote-line")!;
+    remoteLine.hidden = !state.remote;
+    remoteLine.querySelector(".u")!.textContent = state.remote ? `원격: ${state.remote.url}` : "";
+    box.querySelector("#g-remote")!.addEventListener("click", () => { close(); openRemoteDialog(); });
     const ul = box.querySelector("ul")!;
     for (const e of g.entries) {
       const li = document.createElement("li");
@@ -1359,6 +1519,99 @@ function openGitDialog() {
   });
 }
 
+/** 원격 주소 바꾸기: 주소 입력 또는 연결된 계정의 저장소 목록에서 고르기. 바꾸면 fetch로 확인한다 (git_set_remote). */
+function openRemoteDialog() {
+  const current = state.remote;
+  if (!current) return;
+  dialog((box, close) => {
+    box.classList.add("wide");
+    box.innerHTML = `
+      <h3>원격 주소 바꾸기</h3>
+      <div class="muted" style="padding:0">지금: <span id="r-cur"></span></div>
+      <div id="r-pick" class="stack"></div>
+      <label>새 원격 주소<input id="r-url" spellcheck="false" placeholder="https://github.com/사용자/저장소.git"></label>
+      <label id="r-conn-row" hidden>인증<select id="r-conn"></select></label>
+      <div class="muted" id="r-note" style="padding:0" hidden></div>
+      <div class="err" id="r-err"></div>
+      <div class="buttons"><button id="r-force" hidden>확인 없이 바꾸기</button><button id="r-cancel">취소</button><button id="r-go" class="primary" disabled>바꾸기</button></div>`;
+    box.querySelector("#r-cur")!.textContent = current.url;
+    const url = box.querySelector<HTMLInputElement>("#r-url")!;
+    const connRowEl = box.querySelector<HTMLElement>("#r-conn-row")!;
+    const connSel = box.querySelector<HTMLSelectElement>("#r-conn")!;
+    const note = box.querySelector<HTMLElement>("#r-note")!;
+    const err = box.querySelector<HTMLElement>("#r-err")!;
+    const go = box.querySelector<HTMLButtonElement>("#r-go")!;
+    const force = box.querySelector<HTMLButtonElement>("#r-force")!;
+    let info: ProviderInfo | null = null;
+    let picked: { connection: string; url: string } | null = null;
+    const picker = repoPicker(box.querySelector<HTMLElement>("#r-pick")!, {
+      selected: () => picked?.url ?? null,
+      onPick: (c, r) => { picked = { connection: c.id, url: r.clone_url }; url.value = r.clone_url; void analyze(); },
+    });
+    // 주소를 분석해 https로 맞추고, 그 호스트의 연결을 고르게 한다
+    const analyze = async () => {
+      const raw = url.value.trim();
+      info = null; force.hidden = true; err.textContent = ""; note.hidden = true; connRowEl.hidden = true;
+      if (picked && picked.url !== raw) picked = null;
+      if (!raw) { go.disabled = true; return; }
+      const p = await invoke<ProviderInfo>("git_provider", { url: raw });
+      if (url.value.trim() !== raw) return;
+      if (!p.host || !p.https_url.toLowerCase().startsWith("http")) {
+        err.textContent = "https 저장소 주소를 입력하세요. 예: https://github.com/사용자/저장소.git";
+        go.disabled = true; return;
+      }
+      info = p;
+      if (p.https_url !== raw) {
+        note.textContent = looksSsh(raw) ? "SSH 주소를 https 주소로 바꿨습니다. 토큰으로 인증합니다." : "저장소 주소 형식으로 바꿨습니다.";
+        note.hidden = false;
+        url.value = p.https_url;
+        if (picked && picked.url === raw) picked.url = p.https_url;
+      }
+      const host = p.host.toLowerCase() === "www.github.com" ? "github.com" : p.host.toLowerCase();
+      const same = conn.list.filter((c) => c.host === host);
+      connSel.textContent = "";
+      for (const c of same) connSel.append(new Option(`${connName(c)} · ${connDetail(c)}`, c.id));
+      connSel.append(new Option(same.length ? "자동 (주소에 맞는 연결)" : "연결 없음 (공개 저장소)", ""));
+      const auto = picked?.connection ?? (same.length ? (await invoke<ConnView | null>("conn_for_url", { url: url.value.trim() }).catch(() => null))?.id : undefined);
+      connSel.value = auto ?? "";
+      connRowEl.hidden = false;
+      go.disabled = url.value.trim() === current.url;
+    };
+    let timer = 0;
+    url.addEventListener("input", () => { clearTimeout(timer); go.disabled = true; timer = window.setTimeout(() => void analyze(), 400); });
+    url.addEventListener("blur", () => { clearTimeout(timer); void analyze(); });
+    connSel.addEventListener("change", () => { force.hidden = true; err.textContent = ""; });
+    box.querySelector("#r-cancel")!.addEventListener("click", close);
+    const apply = async (verify: boolean) => {
+      if (!info) return;
+      go.disabled = true; force.hidden = true; box.dataset.busy = "1";
+      err.textContent = verify ? "새 원격에 연결해 확인하는 중…" : "";
+      const host = info.host;
+      try {
+        await invoke("git_set_remote", { url: url.value.trim(), connection: connSel.value || null, verify, username: gitUser(host) || info.username_hint || "git" });
+        delete box.dataset.busy;
+        close();
+        autoReset();
+        await refreshGit();
+        toast(verify ? "원격 주소를 바꾸고 연결을 확인했습니다." : "원격 주소를 바꿨습니다.");
+      } catch (e) {
+        delete box.dataset.busy;
+        go.disabled = false;
+        const kind = errKind(e);
+        err.textContent = kind === "auth" ? "새 원격에 인증하지 못했습니다. 고른 계정에 이 저장소 권한이 있는지 확인하세요. 원격 주소는 바꾸지 않았습니다."
+          : kind === "reconnect_required" ? "고른 연결이 만료되었습니다. 설정에서 다시 연결하세요. 원격 주소는 바꾸지 않았습니다."
+          : kind === "network" ? "새 원격에 연결하지 못했습니다. 주소와 인터넷 연결을 확인하세요. 원격 주소는 바꾸지 않았습니다."
+          : `확인하지 못했습니다: ${describeGitError(e)} 원격 주소는 바꾸지 않았습니다.`;
+        force.hidden = !verify;
+      }
+    };
+    go.addEventListener("click", () => void apply(true));
+    force.addEventListener("click", () => void apply(false));
+    void loadConnections().then(picker.refresh);
+    url.focus();
+  });
+}
+
 function describeGitError(e: unknown): string {
   const obj = (e && typeof e === "object" ? e : {}) as { kind?: string; files?: string[] };
   const files = obj.files ?? [];
@@ -1381,19 +1634,181 @@ function describeGitError(e: unknown): string {
 /** 붙여 넣은 주소가 SSH 형식인가 (안내 문구 선택용) */
 const looksSsh = (u: string) => /^(ssh:|git\+ssh:|ssh\+git:|git:)/i.test(u) || /^[\w.-]+@[\w.-]+:/.test(u);
 
+function formatBytes(n: number): string {
+  if (n < 1024) return `${n} B`;
+  if (n < 1024 * 1024) return `${(n / 1024).toFixed(0)} KB`;
+  if (n < 1024 * 1024 * 1024) return `${(n / 1024 / 1024).toFixed(1)} MB`;
+  return `${(n / 1024 / 1024 / 1024).toFixed(2)} GB`;
+}
+
+/** 입력 한 칸짜리 대화상자. 확인하면 입력값, 취소하면 null. check가 문자열을 돌려주면 오류로 보여 주고 닫지 않는다. */
+function promptDialog(opts: { title: string; message: string; value: string; ok: string; check?: (v: string) => Promise<string | null> }): Promise<string | null> {
+  return new Promise((resolve) => {
+    let result: string | null = null;
+    dialog((box, close) => {
+      box.innerHTML = `<h3></h3><div class="muted" style="padding:0"></div><input id="p-in" spellcheck="false"><div class="err" id="p-err"></div>
+        <div class="buttons"><button id="p-cancel">취소</button><button id="p-ok" class="primary"></button></div>`;
+      box.querySelector("h3")!.textContent = opts.title;
+      box.querySelector(".muted")!.textContent = opts.message;
+      box.querySelector("#p-ok")!.textContent = opts.ok;
+      const input = box.querySelector<HTMLInputElement>("#p-in")!;
+      const err = box.querySelector<HTMLElement>("#p-err")!;
+      input.value = opts.value;
+      const submit = async () => {
+        const v = input.value.trim();
+        if (!v) return;
+        const problem = opts.check ? await opts.check(v) : null;
+        if (problem) { err.textContent = problem; input.focus(); return; }
+        result = v; close();
+      };
+      box.querySelector("#p-ok")!.addEventListener("click", () => void submit());
+      box.querySelector("#p-cancel")!.addEventListener("click", close);
+      input.addEventListener("keydown", (e) => { if (e.key === "Enter") void submit(); else if (e.key === "Escape") close(); });
+      input.focus(); input.select();
+    }, () => resolve(result));
+  });
+}
+
+/** 복제할 폴더 경로. 같은 이름의 폴더(비어 있지 않음)가 있으면 새 이름을 묻는다. 취소하면 null. */
+async function chooseCloneDest(parent: string, name: string): Promise<string | null> {
+  const sep = parent.includes("\\") ? "\\" : "/";
+  const join = (n: string) => `${parent.replace(/[\\/]+$/, "")}${sep}${n}`;
+  const free = async (n: string) => (await invoke<string>("path_state", { path: join(n) }).catch(() => "exists")) !== "exists";
+  if (await free(name)) return join(name);
+  let suggest = `${name}-2`;
+  for (let i = 3; !(await free(suggest)) && i < 100; i++) suggest = `${name}-${i}`;
+  const picked = await promptDialog({
+    title: "같은 이름의 폴더가 있습니다",
+    message: `${shortPath(join(name))} 폴더가 이미 있어 그 안에 복제할 수 없습니다. 새 폴더 이름을 입력하세요.`,
+    value: suggest,
+    ok: "이 이름으로 복제",
+    check: async (v) => {
+      if (/[\\/:*?"<>|]/.test(v) || v === "." || v === "..") return "폴더 이름에 쓸 수 없는 문자가 있습니다.";
+      return (await free(v)) ? null : "이 이름의 폴더도 이미 있습니다.";
+    },
+  });
+  return picked ? join(picked) : null;
+}
+
+/** 연결된 계정의 저장소 목록 (복제 대화상자, 원격 주소 바꾸기). 고르면 onPick. */
+function repoPicker(pick: HTMLElement, opts: { selected: () => string | null; onPick: (c: ConnView, r: RemoteRepo) => void }) {
+  const repoCache = new Map<string, RemoteRepo[]>();
+  let account = "";
+  const render = async () => {
+    const listable = conn.list.filter((c) => c.can_list_repos);
+    pick.textContent = "";
+    if (!listable.length) {
+      const d = document.createElement("div");
+      d.className = "muted"; d.style.padding = "0";
+      d.textContent = "GitHub·GitLab 계정을 연결하면 저장소 목록에서 골라 가져올 수 있습니다. ";
+      const b = document.createElement("button");
+      b.textContent = "서비스 연결";
+      b.addEventListener("click", async () => { if (await openConnectDialog()) void render(); });
+      d.append(b);
+      pick.append(d);
+      return;
+    }
+    if (!listable.some((c) => c.id === account)) account = listable[0].id;
+    const head = document.createElement("div");
+    head.className = "row-buttons";
+    const sel = document.createElement("select");
+    for (const c of listable) sel.append(new Option(`${connName(c)} · ${SERVICE_LABEL[c.service]}`, c.id));
+    sel.value = account;
+    sel.addEventListener("change", () => { account = sel.value; void render(); });
+    const filter = document.createElement("input");
+    filter.type = "search"; filter.placeholder = "저장소 검색"; filter.style.flex = "1";
+    const reload = document.createElement("button");
+    reload.textContent = "새로고침"; reload.title = "목록 다시 불러오기";
+    reload.addEventListener("click", () => { repoCache.delete(account); void render(); });
+    head.append(sel, filter, reload);
+    const list = document.createElement("div");
+    list.className = "repo-list";
+    pick.append(head, list);
+    const c = listable.find((x) => x.id === account)!;
+    let repos = repoCache.get(account);
+    if (!repos) {
+      list.innerHTML = '<div class="muted">불러오는 중…</div>';
+      try {
+        repos = await invoke<RemoteRepo[]>("conn_repos", { id: account });
+        repoCache.set(account, repos);
+      } catch (e) {
+        if (account !== c.id || !list.isConnected) return;
+        list.innerHTML = '<div class="muted"></div>';
+        list.firstElementChild!.textContent = errKind(e) === "reconnect_required" ? "연결이 만료되었습니다." : `목록을 불러오지 못했습니다: ${connectErrorText(e)}`;
+        if (errKind(e) === "reconnect_required") {
+          const b = document.createElement("button");
+          b.textContent = "다시 연결"; b.className = "primary";
+          b.addEventListener("click", async () => { if (await reconnect(c)) { repoCache.delete(c.id); void render(); } });
+          list.firstElementChild!.append(" ", b);
+        }
+        return;
+      }
+    }
+    if (account !== c.id || !list.isConnected) return;
+    const draw = () => {
+      list.textContent = "";
+      const q = filter.value.trim().toLowerCase();
+      const shown = repos!.filter((r) => !q || r.full_name.toLowerCase().includes(q) || (r.description ?? "").toLowerCase().includes(q));
+      if (!repos!.length) {
+        const d = document.createElement("div");
+        d.className = "muted";
+        if (c.install_url) {
+          // GitHub App 사용자 토큰은 앱이 설치된 저장소만 보인다
+          d.textContent = "Leaf Wiki 앱이 설치된 저장소가 없습니다. GitHub에서 앱을 설치하고 쓸 저장소를 고른 뒤 새로고침하세요. ";
+          const b = document.createElement("button");
+          b.textContent = "Leaf Wiki 앱 설치하기 ↗"; b.className = "primary";
+          b.addEventListener("click", () => void openUrl(c.install_url!));
+          d.append(b);
+        } else d.textContent = "이 계정으로 볼 수 있는 저장소가 없습니다. 아래에 주소를 직접 입력하세요.";
+        list.append(d);
+        return;
+      }
+      if (!shown.length) list.innerHTML = '<div class="muted">찾는 저장소가 없습니다</div>';
+      for (const r of shown) {
+        const item = document.createElement("div");
+        item.className = "repo" + (opts.selected() === r.clone_url ? " sel" : "");
+        item.innerHTML = '<div class="t"></div><div class="s"></div>';
+        item.querySelector(".t")!.textContent = r.full_name;
+        if (r.private) { const b = document.createElement("span"); b.className = "badge"; b.textContent = "비공개"; item.querySelector(".t")!.append(" ", b); }
+        item.querySelector(".s")!.textContent = r.description ?? "";
+        item.addEventListener("click", () => { opts.onPick(c, r); draw(); });
+        list.append(item);
+      }
+      if (c.install_url) {
+        const more = document.createElement("div");
+        more.className = "muted"; more.style.fontSize = "12px";
+        more.textContent = "목록에 없는 저장소는 Leaf Wiki 앱 설정에서 추가하세요. ";
+        const b = document.createElement("button");
+        b.textContent = "저장소 추가 ↗";
+        b.addEventListener("click", () => void openUrl(c.install_url!));
+        more.append(b);
+        list.append(more);
+      }
+    };
+    filter.addEventListener("input", draw);
+    draw();
+  };
+  return { refresh: () => void render() };
+}
+
 function openCloneDialog() {
   dialog((box, close) => {
     box.classList.add("wide");
     box.innerHTML = `
-      <h3>저장소 가져오기 (clone)</h3>
+      <h3>저장소 복제</h3>
       <div id="c-pick" class="stack"></div>
       <label>저장소 주소<input id="c-url" placeholder="https://github.com/사용자/저장소.git"></label>
       <div class="muted" id="c-note" style="padding:0" hidden></div>
       <div class="err" id="c-urlerr" hidden></div>
       <div id="c-auth" class="stack" hidden></div>
+      <div class="progress" id="c-progress" hidden>
+        <div class="line"><span id="c-stage"></span><span class="muted" id="c-elapsed"></span></div>
+        <div class="bar indeterminate"><div></div></div>
+        <div class="muted" id="c-detail"></div>
+      </div>
       <div class="err" id="c-err"></div>
       <div class="buttons" id="c-extra" hidden></div>
-      <div class="buttons"><button id="c-cancel">취소</button><button id="c-go" class="primary" disabled>저장할 폴더 선택 후 가져오기</button></div>`;
+      <div class="buttons"><button id="c-cancel">취소</button><button id="c-go" class="primary" disabled>위치 선택 후 복제</button></div>`;
     const pick = box.querySelector<HTMLElement>("#c-pick")!;
     const url = box.querySelector<HTMLInputElement>("#c-url")!;
     const note = box.querySelector<HTMLElement>("#c-note")!;
@@ -1409,107 +1824,10 @@ function openCloneDialog() {
     let picked: { connection: string; url: string } | null = null; // 목록에서 고른 저장소
 
     // ---- 연결된 계정의 저장소 목록
-    const repoCache = new Map<string, RemoteRepo[]>();
-    let account = "";
-    const renderPicker = async () => {
-      const listable = conn.list.filter((c) => c.can_list_repos);
-      pick.textContent = "";
-      if (!listable.length) {
-        const d = document.createElement("div");
-        d.className = "muted"; d.style.padding = "0";
-        d.textContent = "GitHub·GitLab 계정을 연결하면 저장소 목록에서 골라 가져올 수 있습니다. ";
-        const b = document.createElement("button");
-        b.textContent = "서비스 연결";
-        b.addEventListener("click", async () => { if (await openConnectDialog()) void renderPicker(); });
-        d.append(b);
-        pick.append(d);
-        return;
-      }
-      if (!listable.some((c) => c.id === account)) account = listable[0].id;
-      const head = document.createElement("div");
-      head.className = "row-buttons";
-      const sel = document.createElement("select");
-      for (const c of listable) sel.append(new Option(`${connName(c)} · ${SERVICE_LABEL[c.service]}`, c.id));
-      sel.value = account;
-      sel.addEventListener("change", () => { account = sel.value; void renderPicker(); });
-      const filter = document.createElement("input");
-      filter.type = "search"; filter.placeholder = "저장소 검색"; filter.style.flex = "1";
-      const reload = document.createElement("button");
-      reload.textContent = "새로고침"; reload.title = "목록 다시 불러오기";
-      reload.addEventListener("click", () => { repoCache.delete(account); void renderPicker(); });
-      head.append(sel, filter, reload);
-      const list = document.createElement("div");
-      list.className = "repo-list";
-      pick.append(head, list);
-      const c = listable.find((x) => x.id === account)!;
-      let repos = repoCache.get(account);
-      if (!repos) {
-        list.innerHTML = '<div class="muted">불러오는 중…</div>';
-        try {
-          repos = await invoke<RemoteRepo[]>("conn_repos", { id: account });
-          repoCache.set(account, repos);
-        } catch (e) {
-          if (account !== c.id || !list.isConnected) return;
-          list.innerHTML = '<div class="muted"></div>';
-          list.firstElementChild!.textContent = errKind(e) === "reconnect_required" ? "연결이 만료되었습니다." : `목록을 불러오지 못했습니다: ${connectErrorText(e)}`;
-          if (errKind(e) === "reconnect_required") {
-            const b = document.createElement("button");
-            b.textContent = "다시 연결"; b.className = "primary";
-            b.addEventListener("click", async () => { if (await reconnect(c)) { repoCache.delete(c.id); void renderPicker(); } });
-            list.firstElementChild!.append(" ", b);
-          }
-          return;
-        }
-      }
-      if (account !== c.id || !list.isConnected) return;
-      const draw = () => {
-        list.textContent = "";
-        const q = filter.value.trim().toLowerCase();
-        const shown = repos!.filter((r) => !q || r.full_name.toLowerCase().includes(q) || (r.description ?? "").toLowerCase().includes(q));
-        if (!repos!.length) {
-          const d = document.createElement("div");
-          d.className = "muted";
-          if (c.install_url) {
-            // GitHub App 사용자 토큰은 앱이 설치된 저장소만 보인다
-            d.textContent = "Leaf Wiki 앱이 설치된 저장소가 없습니다. GitHub에서 앱을 설치하고 쓸 저장소를 고른 뒤 새로고침하세요. ";
-            const b = document.createElement("button");
-            b.textContent = "Leaf Wiki 앱 설치하기 ↗"; b.className = "primary";
-            b.addEventListener("click", () => void openUrl(c.install_url!));
-            d.append(b);
-          } else d.textContent = "이 계정으로 볼 수 있는 저장소가 없습니다. 아래에 주소를 직접 입력하세요.";
-          list.append(d);
-          return;
-        }
-        if (!shown.length) list.innerHTML = '<div class="muted">찾는 저장소가 없습니다</div>';
-        for (const r of shown) {
-          const item = document.createElement("div");
-          item.className = "repo" + (picked?.url === r.clone_url ? " sel" : "");
-          item.innerHTML = '<div class="t"></div><div class="s"></div>';
-          item.querySelector(".t")!.textContent = r.full_name;
-          if (r.private) { const b = document.createElement("span"); b.className = "badge"; b.textContent = "비공개"; item.querySelector(".t")!.append(" ", b); }
-          item.querySelector(".s")!.textContent = r.description ?? "";
-          item.addEventListener("click", () => {
-            picked = { connection: c.id, url: r.clone_url };
-            url.value = r.clone_url;
-            draw();
-            void analyze();
-          });
-          list.append(item);
-        }
-        if (c.install_url) {
-          const more = document.createElement("div");
-          more.className = "muted"; more.style.fontSize = "12px";
-          more.textContent = "목록에 없는 저장소는 Leaf Wiki 앱 설정에서 추가하세요. ";
-          const b = document.createElement("button");
-          b.textContent = "저장소 추가 ↗";
-          b.addEventListener("click", () => void openUrl(c.install_url!));
-          more.append(b);
-          list.append(more);
-        }
-      };
-      filter.addEventListener("input", draw);
-      draw();
-    };
+    const picker = repoPicker(pick, {
+      selected: () => picked?.url ?? null,
+      onPick: (c, r) => { picked = { connection: c.id, url: r.clone_url }; url.value = r.clone_url; void analyze(); },
+    });
 
     const updateGo = () => {
       go.disabled = !info || !info.host;
@@ -1563,7 +1881,7 @@ function openCloneDialog() {
         b.addEventListener("click", async () => {
           const svc = serviceForHost(host);
           const c = await openConnectDialog(svc === "other" ? { service: svc, host } : { service: svc });
-          if (c) { void renderPicker(); await renderAuth(false); }
+          if (c) { picker.refresh(); await renderAuth(false); }
         });
         d.append(b);
         authBox.append(d);
@@ -1589,7 +1907,39 @@ function openCloneDialog() {
     let timer = 0;
     url.addEventListener("input", () => { clearTimeout(timer); timer = window.setTimeout(() => void analyze(), 400); go.disabled = true; });
     url.addEventListener("blur", () => { clearTimeout(timer); void analyze(); });
-    box.querySelector("#c-cancel")!.addEventListener("click", close);
+    // 복제 중에는 [취소]가 복제를 멈춘다 (core가 받던 폴더를 지운다)
+    let cloning = false;
+    box.querySelector("#c-cancel")!.addEventListener("click", () => {
+      if (cloning) { void invoke("git_clone_cancel"); progress.stage.textContent = "취소하는 중…"; }
+      else close();
+    });
+    const progress = {
+      box: box.querySelector<HTMLElement>("#c-progress")!,
+      stage: box.querySelector<HTMLElement>("#c-stage")!,
+      elapsed: box.querySelector<HTMLElement>("#c-elapsed")!,
+      bar: box.querySelector<HTMLElement>("#c-progress .bar")!,
+      detail: box.querySelector<HTMLElement>("#c-detail")!,
+    };
+    const showProgress = (p: CloneProgress | null) => {
+      const { stage, bar, detail } = progress;
+      let frac: number | null = null;
+      if (!p) { stage.textContent = "원격에 연결하는 중…"; detail.textContent = ""; }
+      else if (p.stage === "receiving") {
+        stage.textContent = "객체 받는 중";
+        frac = p.total_objects ? p.received_objects / p.total_objects : null;
+        detail.textContent = `${p.received_objects.toLocaleString()} / ${p.total_objects.toLocaleString()}개 · ${formatBytes(p.received_bytes)}`;
+      } else if (p.stage === "resolving") {
+        stage.textContent = "받은 객체 정리 중";
+        frac = p.total_deltas ? p.indexed_deltas / p.total_deltas : null;
+        detail.textContent = `${p.indexed_deltas.toLocaleString()} / ${p.total_deltas.toLocaleString()}`;
+      } else {
+        stage.textContent = "파일 풀어 놓는 중";
+        frac = p.total ? p.done / p.total : null;
+        detail.textContent = `${p.done.toLocaleString()} / ${p.total.toLocaleString()}개 파일`;
+      }
+      bar.classList.toggle("indeterminate", frac === null);
+      (bar.firstElementChild as HTMLElement).style.width = frac === null ? "" : `${Math.round(frac * 100)}%`;
+    };
     go.addEventListener("click", async () => {
       if (!info) return;
       const repo = url.value.trim();
@@ -1597,9 +1947,9 @@ function openCloneDialog() {
       const parent = await pickFolder({ directory: true, multiple: false, title: "저장할 위치(상위 폴더)" });
       if (typeof parent !== "string") return;
       const name = repo.replace(/\/+$/, "").replace(/\.git$/, "").split("/").pop() || "wiki";
-      const sep = parent.includes("\\") ? "\\" : "/";
-      const dest = `${parent}${sep}${name}`;
-      go.disabled = true; err.textContent = "가져오는 중…"; extra.hidden = true; extra.textContent = "";
+      const dest = await chooseCloneDest(parent, name);
+      if (!dest) return;
+      go.disabled = true; err.textContent = ""; extra.hidden = true; extra.textContent = "";
       const choice = connSel?.value ?? "token";
       let usedConn: ConnView | undefined;
       try {
@@ -1613,11 +1963,29 @@ function openCloneDialog() {
           connection = c.id;
         }
         usedConn = conn.list.find((c) => c.id === connection);
-        await invoke("git_clone", { url: repo, dest, connection, anonymous: choice === "", username: user?.value || "git" });
+        // 진행 표시: 단계·받은 객체·바이트(core clone-progress 이벤트)와 경과 시간
+        cloning = true; box.dataset.busy = "1";
+        progress.box.hidden = false; authBox.hidden = true; pick.hidden = true; url.disabled = true;
+        showProgress(null);
+        const started = Date.now();
+        const tick = () => { const sec = Math.floor((Date.now() - started) / 1000); progress.elapsed.textContent = `${Math.floor(sec / 60)}:${String(sec % 60).padStart(2, "0")}`; };
+        tick();
+        const timer = window.setInterval(tick, 1000);
+        const unlisten = await listen<CloneProgress>("clone-progress", (ev) => { if (cloning) showProgress(ev.payload); });
+        try {
+          await invoke("git_clone", { url: repo, dest, connection, anonymous: choice === "", username: user?.value || "git" });
+        } finally {
+          cloning = false; delete box.dataset.busy;
+          clearInterval(timer); unlisten();
+          progress.box.hidden = true; pick.hidden = false; url.disabled = false;
+        }
         close();
         await openVault(dest);
+        toast("저장소를 복제했습니다.");
       } catch (e) {
+        authBox.hidden = !info;
         const kind = errKind(e);
+        if (kind === "denied") { err.textContent = "복제를 취소했습니다."; updateGo(); return; }
         if (kind === "reconnect_required" && usedConn) {
           err.textContent = "연결이 만료되었습니다. 다시 연결하세요.";
           const b = document.createElement("button");
@@ -1644,7 +2012,7 @@ function openCloneDialog() {
         updateGo();
       }
     });
-    void loadConnections().then(renderPicker);
+    void loadConnections().then(picker.refresh);
     url.focus();
   });
 }
@@ -1655,7 +2023,8 @@ $("btn-open").addEventListener("click", () => void chooseFolder());
 $("btn-open-empty").addEventListener("click", () => void chooseFolder());
 $("btn-clone-empty").addEventListener("click", openCloneDialog);
 $("btn-clone").addEventListener("click", openCloneDialog);
-$("btn-connections").addEventListener("click", openConnectionsDialog);
+$("btn-settings").addEventListener("click", openSettingsDialog);
+el.vaultSwitch.addEventListener("click", () => void openVaultMenu());
 el.btnHome.addEventListener("click", () => state.vault?.home && void navigate(state.vault.home));
 el.btnBack.addEventListener("click", () => void goBack());
 el.btnForward.addEventListener("click", () => void goForward());
@@ -1665,13 +2034,6 @@ el.btnCancel.addEventListener("click", () => void cancelEdit());
 el.gitLine.addEventListener("click", openGitDialog);
 $("ssh-convert").addEventListener("click", () => void convertToHttps());
 $("ssh-later").addEventListener("click", () => { sshDismissed = true; renderSshBanner(); });
-el.btnTitles.addEventListener("click", () => {
-  state.treeTitles = !state.treeTitles;
-  localStorage.setItem(TREE_TITLES_KEY, state.treeTitles ? "1" : "0");
-  el.btnTitles.textContent = state.treeTitles ? "제목" : "파일명";
-  renderTree();
-});
-el.btnTitles.textContent = state.treeTitles ? "제목" : "파일명";
 
 window.addEventListener("keydown", (e) => {
   const mod = e.metaKey || e.ctrlKey;
@@ -1734,8 +2096,12 @@ window.addEventListener("keydown", (e) => {
 {
   void (async () => {
     await loadConnections();
+    renderSettingsDot();
     void migrateLegacyTokens();
-    const start = (await invoke<string | null>("initial_vault")) ?? localStorage.getItem(LAST_VAULT_KEY);
+    // 실행 인자 > 볼트 목록에서 마지막으로 연 볼트 > 예전 버전이 기억한 볼트
+    const start = (await invoke<string | null>("initial_vault"))
+      ?? (await invoke<string | null>("last_vault").catch(() => null))
+      ?? localStorage.getItem(LAST_VAULT_KEY);
     if (start) await openVault(start);
     else showEmpty("폴더를 열어 문서를 읽으세요.");
   })();

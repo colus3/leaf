@@ -88,6 +88,101 @@ pub fn clone(url: &str, dest: impl AsRef<Path>, cred: Option<&Credentials>) -> R
     Ok(repo).map(|_| ())
 }
 
+/// clone 진행 단계 (iOS `GitProgress` 와 같은 구성). 숫자는 UniFFI 로 넘기기 쉽게 u32/u64.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(tag = "stage", rename_all = "snake_case")]
+pub enum CloneProgress {
+    /// 객체 받는 중
+    Receiving { received_objects: u32, total_objects: u32, received_bytes: u64 },
+    /// 받은 델타 해석 중
+    Resolving { indexed_deltas: u32, total_deltas: u32 },
+    /// 작업 트리에 파일 쓰는 중
+    Checkout { done: u32, total: u32 },
+}
+
+/// 진행 상황을 알리며 clone 한다. `on_progress` 가 false 를 돌려주면 취소하고 `ErrorKind::Denied` 를 낸다
+/// (취소하면 libgit2 가 만들던 폴더를 지운다). Checkout 단계는 libgit2 가 중단을 지원하지 않아 반환값을 무시하고 끝까지 쓴다.
+/// 콜백은 아주 자주 불리므로 화면 갱신 빈도는 호출하는 쪽에서 조절한다.
+pub fn clone_with_progress(
+    url: &str,
+    dest: impl AsRef<Path>,
+    cred: Option<&Credentials>,
+    on_progress: &mut dyn FnMut(CloneProgress) -> bool,
+) -> Result<()> {
+    isolate_config();
+    let cb_cell = std::cell::RefCell::new(on_progress);
+    let cancelled = std::cell::Cell::new(false);
+    let mut rc = callbacks(cred);
+    rc.transfer_progress(|p| {
+        let ev = if p.total_objects() > 0 && p.received_objects() == p.total_objects() && p.total_deltas() > 0 {
+            CloneProgress::Resolving { indexed_deltas: p.indexed_deltas() as u32, total_deltas: p.total_deltas() as u32 }
+        } else {
+            CloneProgress::Receiving {
+                received_objects: p.received_objects() as u32,
+                total_objects: p.total_objects() as u32,
+                received_bytes: p.received_bytes() as u64,
+            }
+        };
+        let go = (cb_cell.borrow_mut())(ev);
+        if !go {
+            cancelled.set(true);
+        }
+        go
+    });
+    let mut fo = FetchOptions::new();
+    fo.remote_callbacks(rc);
+    let mut co = git2::build::CheckoutBuilder::new();
+    co.progress(|_path, done, total| {
+        let _ = (cb_cell.borrow_mut())(CloneProgress::Checkout { done: done as u32, total: total as u32 });
+    });
+    let result = RepoBuilder::new().fetch_options(fo).with_checkout(co).clone(url, dest.as_ref());
+    let repo = match result {
+        Ok(r) => r,
+        Err(_) if cancelled.get() => return Err(LeafError::new(ErrorKind::Denied, "clone 을 취소했습니다")),
+        Err(e) => return Err(e.into()),
+    };
+    if repo.head().is_err() {
+        repo.set_head("refs/heads/main")?;
+    }
+    Ok(())
+}
+
+/// origin 에서 fetch 만 한다 (병합 없음, 원격 추적 브랜치만 갱신). 원격 주소를 바꾼 뒤 접근 확인용.
+/// 인증 실패는 `Auth`, 연결 실패는 `Network`, 저장소 없음(404)은 `Git`. 빈 원격도 성공이다.
+pub fn fetch(dir: impl AsRef<Path>, cred: Option<&Credentials>) -> Result<()> {
+    isolate_config();
+    let repo = Repository::open(dir)?;
+    let mut remote = repo.find_remote("origin")?;
+    let mut fo = FetchOptions::new();
+    fo.remote_callbacks(callbacks(cred));
+    remote.fetch(&[] as &[&str], Some(&mut fo), None)?;
+    Ok(())
+}
+
+/// `check_remote` 결과
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct RemoteCheck {
+    /// 빈 저장소 (원격 HEAD 가 브랜치를 가리키지 않음. 보통 커밋이 하나도 없는 새 저장소)
+    pub empty: bool,
+    /// 원격 기본 브랜치 이름 (예: "main"). 빈 저장소나 알 수 없으면 None.
+    pub default_branch: Option<String>,
+}
+
+/// 저장소 없이 원격 접근을 확인한다 (`git ls-remote` 와 같음). 에러 분류는 `fetch` 와 같다.
+pub fn check_remote(url: &str, cred: Option<&Credentials>) -> Result<RemoteCheck> {
+    isolate_config();
+    let mut remote = git2::Remote::create_detached(url)?;
+    let conn = remote.connect_auth(git2::Direction::Fetch, Some(callbacks(cred)), None)?;
+    // `conn.list()` 는 쓰지 않는다: 빈 저장소에서 git2 0.20 이 null 포인터로 slice 를 만들어 abort 한다.
+    // 기본 브랜치(원격 HEAD)가 없으면 빈 저장소로 본다.
+    let default_branch = conn
+        .default_branch()
+        .ok()
+        .and_then(|b| b.as_str().and_then(|s| s.strip_prefix("refs/heads/")).map(String::from));
+    let empty = default_branch.is_none();
+    Ok(RemoteCheck { empty, default_branch })
+}
+
 /// fetch 후 병합한다. 규칙은 core/README.md "pull 병합 규칙" 참고.
 /// - 최신이면 UpToDate, 원격만 앞서면 FastForwarded, 갈라졌고 충돌이 없으면 merge 커밋을 만들고 Merged.
 /// - 충돌이 있으면 `Conflict` 에러(files = 충돌 파일). 병합은 메모리에서만 하므로 작업 트리/인덱스/HEAD 는 그대로다.

@@ -33,8 +33,34 @@ input:focus, textarea:focus { outline: 2px solid var(--leaf-accent-soft); border
   background: var(--leaf-sidebar); border-right: 1px solid var(--leaf-border);
   display: flex; flex-direction: column; position: relative; flex: none;
 }
-#sidebar-head { display: flex; align-items: center; gap: var(--leaf-space-sm); padding: var(--leaf-space-md) var(--leaf-space-md) var(--leaf-space-sm); padding-top: 38px; }
-#vault-name { font-weight: 600; flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#sidebar-head { display: flex; align-items: center; gap: 2px; padding: var(--leaf-space-md) var(--leaf-space-sm) var(--leaf-space-sm); padding-top: 38px; }
+/* 볼트 이름: 크게 보여 주고 ▾로 누를 수 있음을 알린다 (볼트 목록을 연다) */
+#vault-switch {
+  flex: 1; min-width: 0; display: flex; align-items: center; gap: 4px; border: 0; padding: 4px 6px;
+  font-size: 16px; font-weight: 650; text-align: left;
+}
+#vault-switch.open { background: var(--leaf-hover); }
+#vault-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#vault-switch .caret { color: var(--leaf-muted); font-size: 12px; flex: none; }
+/* 아이콘 버튼 (사이드바 머리, 툴바) */
+.icon-btn {
+  position: relative; flex: none; width: 28px; height: 28px; padding: 0; border: 0;
+  display: inline-flex; align-items: center; justify-content: center; color: var(--leaf-muted);
+}
+.icon-btn:hover:not(:disabled) { color: var(--leaf-fg); }
+.icon-btn svg { width: 17px; height: 17px; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
+.badge-dot { position: absolute; top: 4px; right: 4px; width: 7px; height: 7px; border-radius: 50%; background: var(--leaf-orange); }
+/* 툴팁: data-tip (아래쪽에 표시) */
+[data-tip] { position: relative; }
+[data-tip]:hover::after {
+  content: attr(data-tip); position: absolute; top: calc(100% + 4px); left: 50%; transform: translateX(-50%);
+  background: var(--leaf-fg); color: var(--leaf-bg); font-size: var(--leaf-font-size-small); font-weight: 400;
+  padding: 3px 7px; border-radius: var(--leaf-radius-sm); white-space: nowrap; z-index: 30; pointer-events: none;
+  transition-delay: .4s;
+}
+#vault-switch[data-tip]:hover::after { left: 8px; transform: none; }
+#sidebar-head .icon-btn:last-child[data-tip]:hover::after { left: auto; right: 0; transform: none; }
+#vault-switch.open::after { display: none; }
 #search { margin: 0 var(--leaf-space-md) var(--leaf-space-sm); width: calc(100% - 2 * var(--leaf-space-md)); }
 #tree, #results { flex: 1; overflow: auto; padding: 0 var(--leaf-space-xs) var(--leaf-space-md); }
 /* 손잡이: 경계선 양쪽으로 걸쳐 잡기 쉽게 하고, 본문(iframe)보다 위에 둔다. */
@@ -190,3 +216,44 @@ select {
 .repo .t { font-weight: 600; }
 .repo .s { color: var(--leaf-muted); font-size: var(--leaf-font-size-small); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .repo .s:empty { display: none; }
+
+/* 볼트 목록 (볼트 이름을 누르면 열리는 메뉴) */
+.popover-scrim { position: fixed; inset: 0; z-index: 15; }
+.popover {
+  position: fixed; z-index: 16; width: 360px; max-width: calc(100vw - 24px); max-height: 70vh; overflow: auto;
+  background: var(--leaf-bg); border: 1px solid var(--leaf-border); border-radius: var(--leaf-radius-lg);
+  box-shadow: 0 8px 28px #0003; padding: var(--leaf-space-xs);
+}
+.popover .head { color: var(--leaf-muted); font-size: var(--leaf-font-size-small); padding: 6px 10px 4px; }
+.vault-item { display: flex; align-items: flex-start; gap: 8px; padding: 7px 8px 7px 6px; border-radius: var(--leaf-radius-md); cursor: default; }
+.vault-item:hover { background: var(--leaf-hover); }
+.vault-item.missing { opacity: .55; }
+.vault-item .check { width: 16px; flex: none; color: var(--leaf-accent); font-weight: 700; text-align: center; line-height: 20px; }
+.vault-item .body { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 1px; }
+.vault-item .t { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.vault-item .s { color: var(--leaf-muted); font-size: var(--leaf-font-size-small); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.vault-item .more { flex: none; border: 0; padding: 0 6px; color: var(--leaf-muted); line-height: 20px; visibility: hidden; }
+.vault-item:hover .more, .vault-item .more.open { visibility: visible; }
+.badge.warn { color: var(--leaf-orange); border-color: var(--leaf-orange); }
+.popover .sep { border-top: 1px solid var(--leaf-border); margin: var(--leaf-space-xs) 0; }
+.menu-item { display: flex; width: 100%; align-items: center; gap: 8px; border: 0; border-radius: var(--leaf-radius-md); padding: 6px 10px; text-align: left; }
+.menu-item svg { width: 16px; height: 16px; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; color: var(--leaf-muted); }
+.menu-item.danger { color: var(--leaf-red); }
+.context-menu { width: 200px; z-index: 17; }
+
+/* 설정 */
+.dialog h4 { margin: var(--leaf-space-sm) 0 0; font-size: var(--leaf-font-size-ui); }
+.seg { display: inline-flex; border: 1px solid var(--leaf-border); border-radius: var(--leaf-radius-md); overflow: hidden; align-self: flex-start; }
+.seg button { border: 0; border-radius: 0; padding: 3px 12px; }
+.seg button.on { background: var(--leaf-accent-soft); color: var(--leaf-accent); font-weight: 600; }
+
+/* 복제 진행 */
+.progress { display: flex; flex-direction: column; gap: 6px; }
+.progress .bar { height: 6px; border-radius: var(--leaf-radius-pill); background: var(--leaf-hover); overflow: hidden; }
+.progress .bar > div { height: 100%; background: var(--leaf-accent); width: 0; transition: width .15s; }
+.progress .bar.indeterminate > div { width: 30%; animation: leaf-indet 1.2s ease-in-out infinite; }
+@keyframes leaf-indet { from { transform: translateX(-100%); } to { transform: translateX(340%); } }
+.progress .line { display: flex; justify-content: space-between; gap: 8px; font-size: 13px; }
+.progress .line .muted { padding: 0; }
+.remote-line { display: flex; align-items: center; gap: 8px; font-size: 13px; }
+.remote-line .u { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--leaf-muted); }

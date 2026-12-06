@@ -10,12 +10,17 @@
   <div id="app">
     <aside id="sidebar">
       <div id="sidebar-head">
-        <span id="vault-name">Leaf</span>
-        <button id="btn-titles" class="icon" title="트리 표시: 제목/파일명">제목</button>
-        <button id="btn-home" class="icon" title="홈" disabled>홈</button>
-        <button id="btn-open" class="icon" title="폴더 열기">열기</button>
-        <button id="btn-clone" class="icon" title="저장소 가져오기">clone</button>
-        <button id="btn-connections" class="icon" title="설정 · 연결된 서비스 (GitHub, GitLab 등)">연결</button>
+        <button id="vault-switch" aria-haspopup="menu" data-tip="볼트 바꾸기"><span id="vault-name">Leaf</span><span class="caret" aria-hidden="true">▾</span></button>
+        <button id="btn-clone" class="icon-btn" aria-label="저장소 복제" data-tip="저장소 복제">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><path d="m7 10 5 5 5-5"/><path d="M12 15V3"/></svg>
+        </button>
+        <button id="btn-open" class="icon-btn" aria-label="폴더 열기" data-tip="폴더 열기">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 10v6"/><path d="M9 13h6"/><path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z"/></svg>
+        </button>
+        <button id="btn-settings" class="icon-btn" aria-label="설정" data-tip="설정">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z"/><circle cx="12" cy="12" r="3"/></svg>
+          <span class="badge-dot" id="settings-dot" hidden></span>
+        </button>
       </div>
       <input id="search" type="search" placeholder="검색 (Cmd/Ctrl+K)">
       <nav id="tree"></nav>
@@ -27,6 +32,9 @@
       <header id="toolbar">
         <button id="btn-back" title="뒤로" disabled>←</button>
         <button id="btn-forward" title="앞으로" disabled>→</button>
+        <button id="btn-home" class="icon-btn" aria-label="홈" title="홈 문서" disabled>
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M15 21v-8a1 1 0 0 0-1-1h-4a1 1 0 0 0-1 1v8"/><path d="M3 10a2 2 0 0 1 .709-1.528l7-5.999a2 2 0 0 1 2.582 0l7 5.999A2 2 0 0 1 21 10v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>
+        </button>
         <span id="doc-title"></span><span id="dirty-dot" hidden></span>
         <span id="toolbar-spacer"></span>
         <button id="btn-edit" hidden>편집</button>
@@ -39,7 +47,7 @@
         <div id="empty">
           <img src="/leaf-256.png" alt="">
           <div id="empty-msg">폴더를 열어 문서를 읽으세요.</div>
-          <div class="actions"><button id="btn-clone-empty">저장소 가져오기(clone)</button><button id="btn-open-empty" class="primary">폴더 열기</button></div>
+          <div class="actions"><button id="btn-clone-empty">저장소 복제</button><button id="btn-open-empty" class="primary">폴더 열기</button></div>
         </div>
         <iframe id="viewer" hidden></iframe>
         <textarea id="editor" spellcheck="false" hidden></textarea>

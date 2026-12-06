@@ -62,6 +62,8 @@ pub struct ConnView {
     pub install_url: Option<String>,
     /// 토큰이 만료·취소되어 다시 연결해야 함
     pub needs_reconnect: bool,
+    /// 갱신 토큰이 있어 만료되어도 자동으로 갱신된다 (설정 화면에 "자동 갱신"으로 표시)
+    pub auto_refresh: bool,
 }
 
 /// [+ 연결] 화면에 보일 서비스
@@ -146,6 +148,7 @@ impl ConnState {
             can_list_repos: auth::supports_repo_list(c.service),
             install_url: if c.method == AuthMethod::Oauth { auth::app_install_url(c.service) } else { None },
             needs_reconnect: lock(&self.reconnect).contains(&c.id),
+            auto_refresh: load_tokens(&c.id).is_some_and(|t| t.refresh_token.is_some()),
             connection: c.clone(),
         }
     }

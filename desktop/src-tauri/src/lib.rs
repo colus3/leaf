@@ -2,11 +2,13 @@
 //! 비즈니스 로직은 `leaf-core`를 호출하고, 여기서는 연결과 git 서비스 연결 보관(설정 파일 + OS 키체인, connect.rs)만 한다.
 
 mod connect;
+mod recent;
 mod scheme;
 mod vault;
 mod watch;
 
 use connect::ConnState;
+use recent::RecentState;
 use leaf_core::{git, Backlink, Credentials, FileNode, GitStatus, LeafError, PullOutcome, RemoteRepo, SearchHit, ServiceKind, WikiLink};
 use tauri::{async_runtime::spawn_blocking, AppHandle, Manager, State};
 use vault::{VaultInfo, VaultState};
@@ -36,10 +38,35 @@ fn initial_vault() -> Option<String> {
 }
 
 #[tauri::command]
-fn open_vault(app: tauri::AppHandle, state: State<VaultState>, watch: State<WatchState>, path: String) -> Res<VaultInfo> {
+fn open_vault(app: tauri::AppHandle, state: State<VaultState>, watch: State<WatchState>, recent: State<RecentState>, path: String) -> Res<VaultInfo> {
     let info = state.open(&path)?;
+    recent.touch(&info.root, false);
     watch.start(app, std::path::PathBuf::from(&info.root));
     Ok(info)
+}
+
+/// 볼트 목록 (최근에 연 순서). 원격·연결은 저장소에서 읽는다.
+#[tauri::command]
+fn vault_list(recent: State<RecentState>, conns: State<ConnState>) -> Vec<recent::VaultEntry> {
+    recent.entries(&conns)
+}
+
+/// 목록에서만 지운다. 폴더와 파일은 그대로 둔다.
+#[tauri::command]
+fn vault_forget(recent: State<RecentState>, path: String) {
+    recent.remove(&path)
+}
+
+/// 마지막으로 연 볼트 (앱 시작 때)
+#[tauri::command]
+fn last_vault(recent: State<RecentState>) -> Option<String> {
+    recent.last()
+}
+
+/// 복제할 폴더 상태: "missing" | "empty" | "exists"
+#[tauri::command]
+fn path_state(path: String) -> Res<&'static str> {
+    recent::path_state(&path)
 }
 
 /// 새 문서를 만든다. 이미 있으면 오류. 만든 뒤 트리를 새로 스캔해서 돌려준다.
@@ -274,25 +301,88 @@ fn git_convert_to_https(state: State<VaultState>) -> Res<String> {
     Ok(https)
 }
 
+/// origin 주소를 바꾸고 쓸 연결을 기억한다 (`leaf.connection`, None 이면 지워서 주소로 고르게 한다).
+/// `verify` 면 바꾼 뒤 fetch 로 확인하고, 실패하면 원래 주소·연결로 되돌리고 그 오류를 돌려준다.
+#[tauri::command]
+async fn git_set_remote(app: AppHandle, state: State<'_, VaultState>, url: String, connection: Option<String>, verify: bool, username: String) -> Res<Option<RemoteInfo>> {
+    let root = root_of(&state)?;
+    let url = url.trim().to_string();
+    if url.is_empty() {
+        return Err(LeafError::new(leaf_core::ErrorKind::InvalidPath, "원격 주소를 입력하세요"));
+    }
+    blocking(move || {
+        let old_url = git::remote_url(&root);
+        let old_conn = git::repo_connection(&root);
+        git::set_remote_url(&root, &url)?;
+        git::set_repo_connection(&root, connection.as_deref())?;
+        if verify {
+            let checked = (|| {
+                let (cred, _) = app.state::<ConnState>().clone_credentials(&url, connection.as_deref(), false, &username)?;
+                git::fetch(&root, cred.as_ref())
+            })();
+            if let Err(e) = checked {
+                if let Some(old) = old_url {
+                    let _ = git::set_remote_url(&root, &old);
+                }
+                let _ = git::set_repo_connection(&root, old_conn.as_deref());
+                return Err(e);
+            }
+        }
+        Ok(())
+    })
+    .await?;
+    git_remote(state)
+}
+
 #[tauri::command]
 fn git_status(state: State<VaultState>) -> Res<GitStatus> {
     git::status(root_of(&state)?)
 }
 
+/// 진행 중인 clone 취소 표시 (한 번에 하나)
+#[derive(Default)]
+struct CloneCancel(std::sync::atomic::AtomicBool);
+
 /// clone. `connection` 이 있으면 그 연결로, `anonymous` 면 자격 증명 없이, 아니면 주소에 맞는 연결(없으면 예전 PAT).
+/// 진행 상황은 `clone-progress` 이벤트(core `CloneProgress`, 100ms 간격)로 보낸다. `git_clone_cancel` 로 취소하면 `denied`.
 /// 연결을 썼으면 새 저장소에 기억한다.
 #[tauri::command]
 async fn git_clone(app: AppHandle, url: String, dest: String, connection: Option<String>, anonymous: bool, username: String) -> Res<()> {
+    use std::sync::atomic::Ordering;
+    use tauri::Emitter;
+    app.state::<CloneCancel>().0.store(false, Ordering::SeqCst);
     blocking(move || {
         let s = app.state::<ConnState>();
         let (cred, id) = s.clone_credentials(&url, connection.as_deref(), anonymous, &username)?;
-        git::clone(&url, &dest, cred.as_ref())?;
+        let mut last = std::time::Instant::now() - std::time::Duration::from_secs(1);
+        let mut last_stage = String::new();
+        let mut on_progress = |p: leaf_core::CloneProgress| {
+            // 단계가 바뀌면 바로, 같은 단계는 100ms 에 한 번만 보낸다
+            let stage = match &p {
+                leaf_core::CloneProgress::Receiving { .. } => "receiving",
+                leaf_core::CloneProgress::Resolving { .. } => "resolving",
+                leaf_core::CloneProgress::Checkout { .. } => "checkout",
+            };
+            if stage != last_stage || last.elapsed() >= std::time::Duration::from_millis(100) {
+                last = std::time::Instant::now();
+                last_stage = stage.to_string();
+                let _ = app.emit("clone-progress", &p);
+            }
+            !app.state::<CloneCancel>().0.load(Ordering::SeqCst)
+        };
+        git::clone_with_progress(&url, &dest, cred.as_ref(), &mut on_progress)?;
         if let Some(id) = id {
             let _ = git::set_repo_connection(&dest, Some(&id));
         }
+        app.state::<RecentState>().touch(&dest, true);
         Ok(())
     })
     .await
+}
+
+#[tauri::command]
+fn git_clone_cancel(cancel: State<CloneCancel>) {
+    cancel.0.store(true, std::sync::atomic::Ordering::SeqCst);
 }
 
 #[tauri::command]
@@ -364,19 +454,22 @@ pub fn run() {
         .manage(VaultState::default())
         .manage(WatchState::default())
         .manage(ConnState::default())
+        .manage(RecentState::default())
+        .manage(CloneCancel::default())
         .setup(|app| {
             // 연결 목록(비밀 아님)은 앱 설정 폴더에. 토큰은 키체인 (connect.rs).
             let dir = app.path().app_config_dir()?;
             app.state::<ConnState>().load(dir.join("connections.json"));
+            app.state::<RecentState>().load(dir.join("vaults.json"));
             Ok(())
         })
         .register_uri_scheme_protocol("leaf", |ctx, req| scheme::handle(ctx, req))
         .invoke_handler(tauri::generate_handler![
-            initial_vault, open_vault, create_text, delete_file, vault_titles, refresh_vault, vault_tree, home_path, resolve_wikilink, resolve_relative_link, doc_title, read_text, write_text,
+            initial_vault, open_vault, vault_list, vault_forget, last_vault, path_state, create_text, delete_file, vault_titles, refresh_vault, vault_tree, home_path, resolve_wikilink, resolve_relative_link, doc_title, read_text, write_text,
             search, backlinks, outgoing_links,
             git_sync, git_provider,
             conn_services, conn_list, conn_token, conn_device_start, conn_device_wait, conn_device_cancel, conn_remove, conn_repos, conn_for_vault, conn_set_vault, conn_for_url, conn_migrate_legacy,
-            git_remote, git_convert_to_https, git_status, git_clone, git_pull, git_commit, git_push, git_discard,
+            git_remote, git_set_remote, git_convert_to_https, git_status, git_clone, git_clone_cancel, git_pull, git_commit, git_push, git_discard,
         ])
         .run(tauri::generate_context!())
         .expect("Leaf 실행 중 오류");

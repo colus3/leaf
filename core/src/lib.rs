@@ -15,7 +15,7 @@ pub mod vault;
 pub use auth::{AuthMethod, Connection, ConnectResult, DeviceCode, DevicePoll, RemoteRepo, ServiceKind, TokenSet};
 pub use error::{ErrorKind, LeafError, Result};
 pub use remote::{ProviderInfo, ProviderKind};
-pub use git::{Credentials, GitStatus, PullOutcome, StatusEntry};
+pub use git::{CloneProgress, Credentials, GitStatus, PullOutcome, RemoteCheck, StatusEntry};
 pub use links::{Backlink, WikiLink};
 pub use search::SearchHit;
 pub use title::extract_title;
