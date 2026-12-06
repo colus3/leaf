@@ -246,7 +246,7 @@ struct SyncView: View {
         } else if let host = sync.remoteHost {
             Button("계정 연결") { connectStart = .forHost(host) }
                 .buttonStyle(.bordered)
-            Button("토큰으로 연결") { connectStart = .token(GitService.forHost(host) ?? .other, host: host, username: nil) }
+            Button("토큰으로 연결") { connectStart = .token(ServiceAuth.guessService(host: host) ?? .other, host: host, username: nil) }
                 .buttonStyle(.bordered)
         }
     }
@@ -277,7 +277,7 @@ struct SyncView: View {
                 Text("\(host)에 연결된 계정이 없습니다. 공개 저장소는 연결 없이 받을 수 있습니다.")
                     .font(.callout).foregroundStyle(LeafColor.muted)
                 Button("계정 연결") { connectStart = .forHost(host) }
-                Button("토큰으로 연결") { connectStart = .token(GitService.forHost(host) ?? .other, host: host, username: nil) }
+                Button("토큰으로 연결") { connectStart = .token(ServiceAuth.guessService(host: host) ?? .other, host: host, username: nil) }
             } else {
                 Text("원격 저장소가 없습니다.").foregroundStyle(LeafColor.muted)
             }

@@ -461,3 +461,85 @@ struct KeychainConnectionTests {
         #expect(k.load(id: id) == nil)
     }
 }
+
+// MARK: - 다른 서버(self-managed GitLab · GitHub Enterprise)의 애플리케이션 ID
+
+struct CustomHostClientIDTests {
+    @Test func resolveClientIDOrder() {
+        // 기본 호스트: 입력이 없으면 기본값 (GitHub 는 있음, gitlab.com 은 미등록이면 nil)
+        #expect(ServiceAuth.resolveClientID(.github, host: "github.com", typed: nil) == ServiceAuth.githubClientID)
+        #expect(ServiceAuth.resolveClientID(.gitlab, host: "gitlab.com", typed: "") == ServiceAuth.defaultClientID(.gitlab, host: "gitlab.com"))
+        // 다른 서버: 기본값이 없으므로 비우면 nil → 토큰 연결로 안내
+        #expect(ServiceAuth.resolveClientID(.gitlab, host: "gitlab.example.com", typed: nil) == nil)
+        #expect(ServiceAuth.resolveClientID(.gitlab, host: "gitlab.example.com", typed: "  \n") == nil)
+        #expect(ServiceAuth.resolveClientID(.github, host: "github.example.com", typed: nil) == nil)
+        // 입력값이 있으면 그것 (앞뒤 공백 제거)
+        #expect(ServiceAuth.resolveClientID(.gitlab, host: "gitlab.example.com", typed: " app-1 ") == "app-1")
+        // 같은 호스트에 이미 브라우저 승인한 연결이 있으면 그 ID (토큰 연결·다른 호스트는 무시)
+        var oauth = conn(.gitlab, "gitlab.example.com", "alice", .oauth)
+        oauth.clientID = "stored-id"
+        var token = conn(.gitlab, "gitlab.example.com", "bob", .token)
+        token.clientID = nil
+        let other = conn(.gitlab, "gitlab.other.com", "carol", .oauth)
+        #expect(ServiceAuth.resolveClientID(.gitlab, host: "gitlab.example.com", typed: nil, connections: [token, other, oauth]) == "stored-id")
+        #expect(ServiceAuth.resolveClientID(.gitlab, host: "gitlab.example.com", typed: "typed", connections: [oauth]) == "typed")
+        #expect(ServiceAuth.resolveClientID(.gitlab, host: "gitlab.example.com", typed: nil, connections: [token]) == nil)
+        // OAuth 미지원 서비스는 항상 nil
+        #expect(ServiceAuth.resolveClientID(.bitbucket, host: "bitbucket.org", typed: "x") == nil)
+    }
+
+    @Test func customHostAndGuessService() {
+        #expect(!ServiceAuth.isCustomHost(.gitlab, host: "gitlab.com"))
+        #expect(!ServiceAuth.isCustomHost(.gitlab, host: ""))
+        #expect(ServiceAuth.isCustomHost(.gitlab, host: "gitlab.example.com"))
+        #expect(ServiceAuth.isCustomHost(.github, host: "github.example.com"))
+
+        #expect(ServiceAuth.guessService(host: "GitLab.com") == .gitlab)
+        #expect(ServiceAuth.guessService(host: "gitlab.example.com") == .gitlab)
+        #expect(ServiceAuth.guessService(host: "github.example.com") == .github)
+        #expect(ServiceAuth.guessService(host: "git.example.com") == nil)
+
+        // 동기화 화면 "계정 연결": self-managed 호스트는 서비스 화면으로, 호스트를 넘겨서 ID 칸이 바로 보이게
+        #expect(ConnectStart.forHost("gitlab.example.com") == .service(.gitlab, host: "gitlab.example.com"))
+        #expect(ConnectStart.forHost("github.com") == .service(.github, host: nil))
+        #expect(ConnectStart.forHost("git.example.com") == .chooser)
+    }
+
+    /// 입력한 ID 로 승인 → 연결에 저장 → Keychain JSON(iCloud 공유 항목)에 들어감 → 다른 기기에서 그 ID 로 갱신 · 다시 연결
+    @MainActor @Test func clientIDIsStoredAndUsedForRefreshAndReconnect() async throws {
+        let host = "gitlab.example.com"
+        let http = MockHTTP()
+            .push(200, #"{"device_code":"d","user_code":"ABCD","verification_uri":"https://gitlab.example.com/oauth/device","expires_in":300,"interval":5}"#)
+            .push(200, #"{"id":1,"username":"alice","name":"Alice"}"#)
+        let code = try await ServiceAuth.startDeviceFlow(http: http, service: .gitlab, host: host, clientID: "my-app-id")
+        #expect(code.clientID == "my-app-id")
+        let result = try await ServiceAuth.completeDeviceFlow(http: http, code: code,
+            tokens: GitTokenSet(accessToken: "old", refreshToken: "r1", expiresAt: 1_000_010))
+        #expect(result.connection.clientID == "my-app-id")
+
+        // 이 기기에 저장: iCloud 공유 항목
+        let secrets = MemoryConnectionSecrets()
+        let store = ConnectionStore(secrets: secrets, http: http, defaults: UserDefaults(suiteName: "leaf-test-\(UUID())")!, now: { 1_000_000 })
+        store.add(result)
+        #expect(secrets.isSynchronizable(id: result.connection.id) == true)
+
+        // Keychain 에 들어가는 JSON 에 client_id 가 있다 (다른 기기는 이 데이터를 그대로 받는다)
+        let data = try JSONEncoder().encode(try #require(secrets.load(id: result.connection.id)))
+        #expect(String(decoding: data, as: UTF8.self).contains(#""client_id":"my-app-id""#))
+        let synced = try JSONDecoder().decode(ConnectionRecord.self, from: data)
+
+        // 다른 기기: 받은 항목으로 만료 임박 토큰을 갱신 → 그 서버, 그 ID 로 요청
+        let otherSecrets = MemoryConnectionSecrets()
+        otherSecrets.save(synced, synchronizable: true)
+        let otherHTTP = MockHTTP().push(200, #"{"access_token":"new","expires_in":7200,"refresh_token":"r2"}"#)
+        let other = ConnectionStore(secrets: otherSecrets, http: otherHTTP, defaults: UserDefaults(suiteName: "leaf-test-\(UUID())")!, now: { 1_000_000 })
+        let tokens = try await other.validTokens(for: synced.id)
+        #expect(tokens.accessToken == "new")
+        #expect(otherHTTP.urls == ["https://gitlab.example.com/oauth/token"])
+        #expect(otherHTTP.requests[0].body == "grant_type=refresh_token&refresh_token=r1&client_id=my-app-id")
+        #expect(!other.needsReconnect(synced.id))
+
+        // 다시 연결은 같은 호스트·ID 로 브라우저 승인을 시작한다
+        #expect(ConnectStart.reconnect(synced.connection) == .device(.gitlab, host: host, clientID: "my-app-id"))
+    }
+}

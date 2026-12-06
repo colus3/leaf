@@ -39,6 +39,35 @@ enum ServiceAuth {
         return value.isEmpty ? nil : value
     }
 
+    /// 서비스 기본 호스트(github.com·gitlab.com)가 아닌가 — self-managed GitLab, GitHub Enterprise 등.
+    /// 이런 호스트는 사용자가 그 서버에 등록한 OAuth 앱의 ID(client_id)를 넣어야 브라우저 승인이 된다.
+    static func isCustomHost(_ service: GitService, host: String) -> Bool {
+        !host.isEmpty && host != service.defaultHost
+    }
+
+    /// 브라우저 승인(Device Flow)에 쓸 client_id. 순서: 입력값 → 같은 호스트의 기존 OAuth 연결에 저장된 값 → 기본값.
+    /// nil 이면 브라우저 승인을 할 수 없다 (토큰 연결로 안내).
+    static func resolveClientID(_ service: GitService, host: String, typed: String?, connections: [GitConnection] = []) -> String? {
+        guard supportsOAuth(service) else { return nil }
+        if let typed = typed?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty { return typed }
+        return knownClientID(service, host: host, connections: connections) ?? defaultClientID(service, host: host)
+    }
+
+    /// 같은 서비스·호스트로 이미 브라우저 승인한 연결의 client_id (두 번째 계정을 연결할 때 다시 입력하지 않게)
+    static func knownClientID(_ service: GitService, host: String, connections: [GitConnection]) -> String? {
+        let host = host.lowercased()
+        return connections.first { $0.service == service && $0.host == host && $0.method == .oauth && $0.clientID?.isEmpty == false }?.clientID
+    }
+
+    /// 원격 호스트에서 서비스를 짐작한다. 잘 알려진 호스트가 아니면 `gitlab.`·`github.` 으로 시작하는 self-managed 서버로 본다.
+    static func guessService(host: String) -> GitService? {
+        let h = host.lowercased()
+        if let s = GitService.forHost(h) { return s }
+        if h.hasPrefix("gitlab.") { return .gitlab }
+        if h.hasPrefix("github.") { return .github }
+        return nil
+    }
+
     /// OAuth 로 연결할 수 있는 서비스인가 (client_id 유무와 무관)
     static func supportsOAuth(_ service: GitService) -> Bool { service == .github || service == .gitlab }
 

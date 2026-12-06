@@ -751,14 +751,15 @@ async function disconnect(c: ConnView): Promise<boolean> {
 
 /** 만료된 연결을 다시 연결한다 (같은 서비스·호스트로 바로 시작). */
 function reconnect(c: ConnView): Promise<ConnView | null> {
-  return openConnectDialog({ service: c.service, host: c.host, token: c.method === "token" });
+  // 브라우저 승인 연결은 처음 쓴 애플리케이션 ID(사내 GitLab 등)로 다시 승인한다
+  return openConnectDialog({ service: c.service, host: c.host, token: c.method === "token", clientId: c.method === "oauth" ? c.client_id : null });
 }
 
 /**
  * 서비스 연결 대화상자. 서비스 고르기 → 브라우저 승인(Device Flow) 또는 토큰.
  * 연결되면 ConnView, 취소하면 null.
  */
-function openConnectDialog(opts: { service?: ServiceKind; host?: string; token?: boolean } = {}): Promise<ConnView | null> {
+function openConnectDialog(opts: { service?: ServiceKind; host?: string; token?: boolean; clientId?: string | null } = {}): Promise<ConnView | null> {
   return new Promise((resolve) => {
     let flowId: string | null = null;
     let result: ConnView | null = null;
@@ -786,7 +787,7 @@ function openConnectDialog(opts: { service?: ServiceKind; host?: string; token?:
           b.className = "svc";
           b.innerHTML = '<strong></strong><span class="muted" style="padding:0"></span>';
           b.querySelector("strong")!.textContent = info.label;
-          b.querySelector("span")!.textContent = info.oauth ? "브라우저에서 승인" : k === "other" ? "사내 git 등 · 토큰" : "토큰으로 연결";
+          b.querySelector("span")!.textContent = info.oauth ? "브라우저에서 승인" : k === "gitlab" ? "토큰 또는 등록한 앱으로 승인" : k === "other" ? "사내 git 등 · 토큰" : "토큰으로 연결";
           b.addEventListener("click", () => serviceStep(k));
           list.append(b);
         }
@@ -794,18 +795,19 @@ function openConnectDialog(opts: { service?: ServiceKind; host?: string; token?:
       };
 
       // 2. 서비스별: 브라우저 승인 또는 토큰
-      const serviceStep = (k: ServiceKind, preferToken = false, host = "") => {
+      // clientId: 사용자가 입력한(또는 연결에 저장된) 애플리케이션 ID. 비면 기본 ID.
+      const serviceStep = (k: ServiceKind, preferToken = false, host = "", clientId = "") => {
         cancelFlow();
         const info = svcInfo(k);
-        const hostEditable = k === "gitlab" || k === "other";
+        const hostEditable = k !== "bitbucket";
         const h = host || (k === "other" ? "" : info.default_host ?? "");
-        // 브라우저 승인은 기본 호스트(github.com, gitlab.com)에서만 client_id가 있다
-        const oauthHere = info.oauth && (!h || h === info.default_host);
-        if (oauthHere && !preferToken) return deviceStep(k, h);
-        tokenStep(k, h, hostEditable, info);
+        // 기본 ID는 기본 호스트(github.com 등)에만 있다. 다른 호스트는 애플리케이션 ID를 입력해야 브라우저 승인을 쓸 수 있다
+        const oauthHere = OAUTH_SERVICES.includes(k) && (!!clientId || (info.oauth && (!h || h === info.default_host)));
+        if (oauthHere && !preferToken) return deviceStep(k, h, clientId);
+        tokenStep(k, h, hostEditable, info, clientId);
       };
 
-      const deviceStep = async (k: ServiceKind, host: string) => {
+      const deviceStep = async (k: ServiceKind, host: string, clientId = "") => {
         const info = svcInfo(k);
         box.innerHTML = `<h3>${info.label} 연결</h3>
           <div id="d-body" class="muted" style="padding:0">승인 코드를 받는 중…</div>
@@ -814,20 +816,20 @@ function openConnectDialog(opts: { service?: ServiceKind; host?: string; token?:
         const body = box.querySelector<HTMLElement>("#d-body")!;
         const err = box.querySelector<HTMLElement>("#d-err")!;
         box.querySelector("#d-cancel")!.addEventListener("click", close);
-        box.querySelector("#d-token")!.addEventListener("click", () => serviceStep(k, true, host));
+        box.querySelector("#d-token")!.addEventListener("click", () => serviceStep(k, true, host, clientId));
         let start: DeviceStart;
         try {
-          start = await invoke<DeviceStart>("conn_device_start", { service: k, host: host || null });
+          start = await invoke<DeviceStart>("conn_device_start", { service: k, host: host || null, clientId: clientId || null });
         } catch (e) {
           body.textContent = "";
-          err.textContent = connectErrorText(e);
+          err.textContent = clientId && errKind(e) === "not_configured" ? CUSTOM_APP_ERROR : connectErrorText(e);
           return;
         }
         flowId = start.flow_id;
         const openTo = start.verification_uri_complete ?? start.verification_uri;
         const mins = Math.max(1, Math.round((start.expires_at - Date.now() / 1000) / 60));
         body.className = "device";
-        body.innerHTML = `<div>브라우저에서 아래 코드를 입력하고 ${k === "github" ? "Leaf Wiki 앱을" : "Leaf를"} 승인하세요.</div>
+        body.innerHTML = `<div>브라우저에서 아래 코드를 입력하고 ${k === "github" && !clientId ? "Leaf Wiki 앱을" : "Leaf를"} 승인하세요.</div>
           <div class="device-code"></div>
           <button id="d-open" class="primary">코드 복사하고 브라우저 열기</button>
           <div class="muted" style="padding:0"></div>
@@ -851,20 +853,27 @@ function openConnectDialog(opts: { service?: ServiceKind; host?: string; token?:
           const kind = errKind(e);
           if (kind === "denied" && !box.isConnected) return;
           body.querySelector(".waiting")?.remove();
-          err.textContent = connectErrorText(e);
+          err.textContent = clientId && kind === "not_configured" ? CUSTOM_APP_ERROR : connectErrorText(e);
           if (kind === "expired" || kind === "denied" || kind === "network") {
             const again = document.createElement("button");
             again.textContent = "다시 시작"; again.className = "primary";
-            again.addEventListener("click", () => void deviceStep(k, host));
+            again.addEventListener("click", () => void deviceStep(k, host, clientId));
             box.querySelector(".buttons")!.prepend(again);
           }
         }
       };
 
-      const tokenStep = (k: ServiceKind, host: string, hostEditable: boolean, info: ServiceInfo) => {
+      const tokenStep = (k: ServiceKind, host: string, hostEditable: boolean, info: ServiceInfo, clientId = "") => {
         const askUser = k === "bitbucket" || k === "other"; // GitHub·GitLab은 API로 계정 이름을 읽는다
-        box.innerHTML = `<h3>${info.label} 토큰으로 연결</h3>
-          ${hostEditable ? `<label>호스트<input id="t-host" placeholder="${k === "gitlab" ? "gitlab.com 또는 사내 GitLab 주소" : "git.example.com"}"></label>` : ""}
+        const oauthable = OAUTH_SERVICES.includes(k);
+        const hostHint = k === "gitlab" ? "gitlab.com 또는 사내 GitLab 주소" : k === "github" ? "github.com 또는 GitHub Enterprise 주소" : "git.example.com";
+        box.innerHTML = `<h3>${info.label} ${oauthable ? "연결" : "토큰으로 연결"}</h3>
+          ${hostEditable ? `<label>호스트<input id="t-host" placeholder="${hostHint}"></label>` : ""}
+          ${oauthable ? `<div id="t-oauth">
+            <label id="t-cid-row">애플리케이션 ID (선택)<input id="t-cid" spellcheck="false" autocomplete="off" placeholder="비우면 토큰으로 연결"></label>
+            <div class="muted" id="t-cid-help" style="padding:0"></div>
+            <div><button type="button" id="t-device" class="primary">브라우저에서 승인</button></div>
+          </div>` : ""}
           <div class="card" id="t-guide"></div>
           ${askUser ? `<label>사용자 이름<input id="t-user" placeholder="${k === "bitbucket" ? "비우면 x-bitbucket-api-token-auth" : "git 사용자 이름"}"></label>` : ""}
           <label>토큰<input id="t-token" type="password"></label>
@@ -879,6 +888,26 @@ function openConnectDialog(opts: { service?: ServiceKind; host?: string; token?:
         const guide = box.querySelector<HTMLElement>("#t-guide")!;
         if (hostIn) hostIn.value = host;
         const curHost = () => (hostIn?.value.trim() || host).replace(/^https?:\/\//, "").replace(/\/.*$/, "").toLowerCase();
+        // 브라우저 승인: 기본 ID가 없는 호스트(사내 GitLab, GitHub Enterprise 등)면 애플리케이션 ID 칸을 보인다
+        const cidIn = box.querySelector<HTMLInputElement>("#t-cid");
+        const cidRow = box.querySelector<HTMLElement>("#t-cid-row");
+        const cidHelp = box.querySelector<HTMLElement>("#t-cid-help");
+        const deviceBtn = box.querySelector<HTMLButtonElement>("#t-device");
+        if (cidIn) cidIn.value = clientId;
+        if (cidHelp) cidHelp.textContent = k === "gitlab"
+          ? "GitLab 관리자 설정 또는 사용자 설정 → 애플리케이션에서 '비공개' 해제, '장치 인증' 허용, scope read_api·read_repository·write_repository로 등록한 앱의 ID"
+          : "GitHub 설정 → Developer settings에서 Device Flow를 허용해 등록한 GitHub App 또는 OAuth App의 Client ID";
+        const hasDefaultId = () => info.oauth && (curHost() || info.default_host) === info.default_host;
+        const renderOauth = () => {
+          if (!cidIn || !deviceBtn) return;
+          const showId = !hasDefaultId();
+          cidRow!.hidden = cidHelp!.hidden = !showId;
+          if (!showId) cidIn.value = "";
+          deviceBtn.hidden = !(cidIn.value.trim() || hasDefaultId());
+        };
+        renderOauth();
+        cidIn?.addEventListener("input", renderOauth);
+        deviceBtn?.addEventListener("click", () => void deviceStep(k, curHost(), cidIn?.value.trim() ?? ""));
         const renderGuide = () => {
           const h = curHost();
           const url = k === "github" ? `https://${h || "github.com"}/settings/personal-access-tokens/new`
@@ -894,7 +923,7 @@ function openConnectDialog(opts: { service?: ServiceKind; host?: string; token?:
         };
         renderGuide();
         const update = () => (go.disabled = !tokenIn.value.trim() || (k === "other" && !curHost()));
-        [hostIn, tokenIn].forEach((i) => i?.addEventListener("input", () => { update(); if (i === hostIn) renderGuide(); }));
+        [hostIn, tokenIn].forEach((i) => i?.addEventListener("input", () => { update(); if (i === hostIn) { renderGuide(); renderOauth(); } }));
         box.querySelector("#t-back")!.addEventListener("click", () => (opts.service ? close() : pickService()));
         go.addEventListener("click", async () => {
           go.disabled = true; err.textContent = "확인하는 중…";
@@ -906,7 +935,7 @@ function openConnectDialog(opts: { service?: ServiceKind; host?: string; token?:
         (hostIn && !hostIn.value ? hostIn : tokenIn).focus();
       };
 
-      if (opts.service) serviceStep(opts.service, !!opts.token, opts.host ?? "");
+      if (opts.service) serviceStep(opts.service, !!opts.token, opts.host ?? "", opts.clientId ?? "");
       else pickService();
     }, () => {
       if (flowId) void invoke("conn_device_cancel", { flowId });
@@ -915,6 +944,10 @@ function openConnectDialog(opts: { service?: ServiceKind; host?: string; token?:
     });
   });
 }
+
+/** 브라우저 승인(Device Flow)을 지원하는 서비스 (core `auth::supports_oauth`) */
+const OAUTH_SERVICES: ServiceKind[] = ["github", "gitlab"];
+const CUSTOM_APP_ERROR = "애플리케이션 ID가 올바르지 않거나 그 앱에 장치 인증(Device Flow)이 꺼져 있습니다. 앱 설정을 확인하거나 토큰으로 연결하세요.";
 
 const errKind = (e: unknown) => (e && typeof e === "object" ? (e as { kind?: string }).kind ?? "" : "");
 

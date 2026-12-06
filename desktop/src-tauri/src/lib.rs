@@ -157,9 +157,10 @@ async fn conn_token(app: AppHandle, service: ServiceKind, host: Option<String>, 
 }
 
 /// 브라우저 승인 시작: 코드를 받아 돌려준다. 이어서 `conn_device_wait` 를 부른다.
+/// `client_id`: 사용자가 입력한 애플리케이션 ID (비우면 기본값).
 #[tauri::command]
-async fn conn_device_start(app: AppHandle, service: ServiceKind, host: Option<String>) -> Res<connect::DeviceStart> {
-    blocking(move || app.state::<ConnState>().device_start(service, host.as_deref())).await
+async fn conn_device_start(app: AppHandle, service: ServiceKind, host: Option<String>, client_id: Option<String>) -> Res<connect::DeviceStart> {
+    blocking(move || app.state::<ConnState>().device_start(service, host.as_deref(), client_id.as_deref())).await
 }
 
 /// 승인될 때까지 백그라운드에서 폴링한다. `conn_device_cancel` 로 취소하면 `denied`.

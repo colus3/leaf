@@ -237,9 +237,12 @@ impl ConnState {
         Ok(r.connection)
     }
 
-    pub fn device_start(&self, service: ServiceKind, host: Option<&str>) -> Res<DeviceStart> {
+    /// `client_id` 가 비었으면 core 의 기본 client_id (없으면 `NotConfigured`).
+    /// 사내 GitLab·GitHub Enterprise 는 사용자가 등록한 앱의 ID 를 넘긴다. 연결에 저장되어 토큰 갱신·재연결에도 쓰인다.
+    pub fn device_start(&self, service: ServiceKind, host: Option<&str>, client_id: Option<&str>) -> Res<DeviceStart> {
         let host = host.map(str::trim).filter(|h| !h.is_empty());
-        let code = auth::start_device_flow(&self.http, service, host, None)?;
+        let client_id = client_id.map(str::trim).filter(|c| !c.is_empty());
+        let code = auth::start_device_flow(&self.http, service, host, client_id)?;
         let flow_id = format!("flow-{}", self.next_flow.fetch_add(1, Ordering::Relaxed));
         let start = DeviceStart {
             flow_id: flow_id.clone(),
@@ -485,7 +488,7 @@ mod tests {
     #[ignore]
     fn https_github_승인_코드_받고_취소() {
         let s = ConnState::default();
-        let start = s.device_start(ServiceKind::Github, None).unwrap();
+        let start = s.device_start(ServiceKind::Github, None, None).unwrap();
         assert!(start.user_code.contains('-'), "{}", start.user_code);
         assert!(start.verification_uri.starts_with("https://github.com/"));
         s.device_cancel(&start.flow_id);

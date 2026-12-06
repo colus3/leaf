@@ -13,8 +13,10 @@ enum ConnectStart: Hashable {
 
     /// 원격 호스트에 맞는 시작 화면 (동기화 화면의 "계정 연결")
     static func forHost(_ host: String) -> ConnectStart {
-        guard let service = GitService.forHost(host) else { return .chooser }
-        return ServiceAuth.supportsOAuth(service) ? .service(service, host: nil) : .token(service, host: nil, username: nil)
+        guard let service = ServiceAuth.guessService(host: host) else { return .chooser }
+        // 기본 호스트가 아니면(self-managed GitLab 등) 호스트를 넘겨 애플리케이션 ID 칸이 바로 보이게 한다
+        let given: String? = ServiceAuth.isCustomHost(service, host: host.lowercased()) ? host.lowercased() : nil
+        return ServiceAuth.supportsOAuth(service) ? .service(service, host: given) : .token(service, host: given, username: nil)
     }
 
     /// 기존 연결을 다시 연결
@@ -134,15 +136,21 @@ struct ServiceMethodView: View {
     var initialHost: String?
     @Binding var path: [ConnectRoute]
 
+    @Environment(ConnectionStore.self) private var store
     @State private var host = ""
     @State private var clientID = ""
-    @State private var isAdvancedShown = false
+    @State private var isServerShown = false
 
     private var effectiveHost: String { (try? ServiceAuth.normalizeHost(service, host)) ?? "" }
-    /// 브라우저 승인에 쓸 client_id (입력값 → 기본값)
+    /// self-managed GitLab · GitHub Enterprise 등 기본 호스트가 아닌 서버
+    private var isCustomHost: Bool { ServiceAuth.isCustomHost(service, host: effectiveHost) }
+    /// 입력칸을 비웠을 때 쓸 값 (같은 호스트의 기존 연결 → 기본값)
+    private var fallbackClientID: String? {
+        ServiceAuth.resolveClientID(service, host: effectiveHost, typed: nil, connections: store.connections)
+    }
+    /// 브라우저 승인에 쓸 client_id. 기본 호스트에서는 입력칸이 안 보이므로 입력값을 쓰지 않는다.
     private var resolvedClientID: String? {
-        let typed = clientID.trimmingCharacters(in: .whitespaces)
-        return typed.isEmpty ? ServiceAuth.defaultClientID(service, host: effectiveHost) : typed
+        ServiceAuth.resolveClientID(service, host: effectiveHost, typed: isCustomHost ? clientID : nil, connections: store.connections)
     }
     private var canUseBrowser: Bool { ServiceAuth.supportsOAuth(service) && resolvedClientID != nil && !effectiveHost.isEmpty }
 
@@ -151,7 +159,7 @@ struct ServiceMethodView: View {
             if ServiceAuth.supportsOAuth(service) {
                 Section {
                     Button {
-                        path.append(.device(service, host: effectiveHost, clientID: clientID.trimmingCharacters(in: .whitespaces).nilIfEmpty))
+                        path.append(.device(service, host: effectiveHost, clientID: resolvedClientID))
                     } label: {
                         Label("브라우저로 연결", systemImage: "safari")
                             .frame(maxWidth: .infinity)
@@ -168,7 +176,7 @@ struct ServiceMethodView: View {
             }
             Section {
                 Button {
-                    path.append(.token(service, host: host.nilIfEmpty, username: nil))
+                    path.append(.token(service, host: isCustomHost ? effectiveHost : nil, username: nil))
                 } label: {
                     Label("토큰으로 연결", systemImage: "key")
                 }
@@ -178,22 +186,26 @@ struct ServiceMethodView: View {
             }
             if ServiceAuth.supportsOAuth(service) {
                 Section {
-                    DisclosureGroup("고급", isExpanded: $isAdvancedShown) {
-                        TextField(service == .github ? "호스트 (GitHub Enterprise)" : "호스트 (self-managed GitLab)", text: $host, prompt: Text(service.defaultHost ?? ""))
+                    DisclosureGroup(service == .github ? "다른 서버 (GitHub Enterprise)" : "다른 서버 (self-managed GitLab)", isExpanded: $isServerShown) {
+                        TextField("호스트", text: $host, prompt: Text(service.defaultHost ?? ""))
                             .autocorrectionDisabled()
                             #if os(iOS)
                             .textInputAutocapitalization(.never)
                             .keyboardType(.URL)
                             #endif
-                        TextField("client_id (Application ID)", text: $clientID)
-                            .autocorrectionDisabled()
-                            #if os(iOS)
-                            .textInputAutocapitalization(.never)
-                            #endif
+                            .accessibilityIdentifier("connect-host")
+                        if isCustomHost {
+                            TextField("애플리케이션 ID (선택)", text: $clientID, prompt: Text(fallbackClientID ?? "애플리케이션 ID (선택)"))
+                                .autocorrectionDisabled()
+                                #if os(iOS)
+                                .textInputAutocapitalization(.never)
+                                #endif
+                                .accessibilityIdentifier("connect-client-id")
+                        }
                     }
                 } footer: {
-                    if isAdvancedShown {
-                        Text(advancedFooter)
+                    if isServerShown && isCustomHost {
+                        Text(clientIDHelp)
                     }
                 }
             }
@@ -205,7 +217,7 @@ struct ServiceMethodView: View {
         .onAppear {
             if host.isEmpty, let initialHost, initialHost != service.defaultHost {
                 host = initialHost
-                isAdvancedShown = true
+                isServerShown = true
             }
         }
     }
@@ -213,19 +225,20 @@ struct ServiceMethodView: View {
     private var browserFooter: String {
         if canUseBrowser {
             return service == .github
-                ? "GitHub에서 Leaf Wiki 앱을 승인합니다. 비밀번호나 토큰을 앱에 입력하지 않습니다."
+                ? (isCustomHost ? "\(effectiveHost)에서 앱을 승인합니다. 비밀번호나 토큰을 앱에 입력하지 않습니다."
+                                : "GitHub에서 Leaf Wiki 앱을 승인합니다. 비밀번호나 토큰을 앱에 입력하지 않습니다.")
                 : "\(effectiveHost)에서 Leaf를 승인합니다. GitLab 17.3 이상이 필요합니다."
         }
         if service == .gitlab, effectiveHost == "gitlab.com" {
-            return "gitlab.com용 Leaf 앱이 아직 등록되지 않아 지금은 토큰으로 연결하세요. self-managed GitLab은 고급에서 호스트와 client_id를 넣으면 브라우저로 연결할 수 있습니다."
+            return "gitlab.com용 Leaf 앱이 아직 등록되지 않아 지금은 토큰으로 연결하세요. 회사 GitLab은 '다른 서버'에서 호스트와 애플리케이션 ID를 넣으면 브라우저로 연결할 수 있습니다."
         }
-        return "이 서버에 등록한 OAuth 앱의 client_id를 고급에 넣으면 브라우저로 연결할 수 있습니다. 아니면 토큰으로 연결하세요."
+        return "\(effectiveHost)에 등록한 애플리케이션의 ID를 넣으면 브라우저로 연결할 수 있습니다. 없으면 토큰으로 연결하세요."
     }
 
-    private var advancedFooter: String {
+    private var clientIDHelp: String {
         service == .github
-            ? "GitHub Enterprise Server는 그 서버에 GitHub App을 만들고 Device Flow를 켠 뒤 client_id를 넣으세요."
-            : "self-managed GitLab은 관리자 화면에서 애플리케이션을 Confidential 해제로 등록하고(scope: read_api, read_repository, write_repository) Application ID를 넣으세요."
+            ? "GitHub Enterprise 설정 → Developer settings → GitHub Apps에서 Device Flow를 켜고 등록한 앱의 Client ID. 비우면 토큰으로 연결합니다."
+            : "GitLab 설정 → 애플리케이션에서 '비공개' 해제, '장치 인증' 허용, scope read_api·read_repository·write_repository로 등록한 앱의 ID. 비우면 토큰으로 연결합니다."
     }
 }
 
