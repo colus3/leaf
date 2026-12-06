@@ -1,12 +1,47 @@
 # cli
 
-Linux CLI (문서를 텍스트로 읽기). 지금은 가능성 확인 단계. 담당: core 에이전트.
+`leaf` CLI: 볼트(markdown 폴더)를 터미널에서 읽고, git 으로 동기화하고, MCP 서버로 제공한다. Linux·macOS. 담당: core 에이전트.
+
+## 설치·업데이트
 
 ```sh
-leaf [-C 볼트경로] ls [경로] | read <문서> | search <질의> | links <문서> | pull | mcp
-leaf connect <github|gitlab|bitbucket|git> [--host H] [--token] [--user U] [--client-id ID] [--no-browser]
-leaf connections | disconnect <연결> | repo list [--connection 연결] | repo add <owner/name|URL> [경로] [--connection 연결]
+curl -fsSL https://raw.githubusercontent.com/colus3/leaf/main/install.sh | sh   # ~/.local/bin/leaf
+leaf update            # 최신 Release 로 바꾸기 (--check: 확인만, --version <태그>: 그 버전으로)
 ```
+
+- `install.sh`(저장소 루트, POSIX sh): OS·아키텍처 감지(Linux x86_64·aarch64, macOS arm64) → `LEAF_VERSION` 또는 최신 Release →
+  `SHA256SUMS.txt` 로 검증 → `LEAF_INSTALL_DIR`(기본 `~/.local/bin`)에 같은 폴더 임시 파일 + `mv` 로 설치. macOS 는 quarantine 제거. PATH 에 없으면 안내.
+- `leaf update`(`src/update.rs`): GitHub API 로 Release 를 찾고 → tar.gz 와 `SHA256SUMS.txt` 받기 → SHA-256 검증 →
+  tar 안의 `leaf` 꺼내기 → 실행 파일 형식(ELF/Mach-O) 확인 → 실행 중인 바이너리와 **같은 폴더**의 임시 파일(0755)에 쓰고
+  `--version` 으로 한 번 실행해 본 뒤 `rename`(원자적 교체). 폴더에 쓸 권한이 없으면 받기 전에 `sudo <경로> update` 를 안내한다.
+  cargo 로 빌드한 바이너리(`target/`, `~/.cargo/bin`)는 `--force` 없이는 덮어쓰지 않는다.
+- 새 버전 알림: 다른 명령이 성공한 뒤 **하루 한 번** 1.5초 제한으로 최신 태그를 확인해 `<설정 폴더>/update-check.json` 에 둔다
+  (실패해도 시각을 기록해 하루 동안 다시 묻지 않는다). 새 버전이 있으면 stderr 에 한 줄. stdout·stderr 가 모두 터미널일 때만 하고,
+  `mcp`·`update`·`completions`·도움말에서는 하지 않는다. 끄기: `LEAF_NO_UPDATE_CHECK=1`.
+- GitHub API 요청 한도(시간당 60회)에 걸리면 `LEAF_GITHUB_TOKEN`(또는 `GITHUB_TOKEN`)을 주면 된다. 토큰은 api.github.com 에만 보낸다.
+
+## 명령
+
+```sh
+leaf [-C 볼트경로] <명령>     # 볼트: -C > LEAF_VAULT > leaf config vault > 현재 폴더
+leaf ls [경로] | read <문서> | search <질의> | links <문서> | mcp
+leaf status                         # 브랜치, 원격, ahead/behind(마지막 fetch 기준), 변경 파일
+leaf commit -m 메시지 [경로...]     # 경로(폴더면 그 아래 전부)만, 없으면 전부. core git::commit_paths
+leaf sync [-m 메시지]               # commit → pull → push (core git::sync)
+leaf pull | push
+leaf config [vault <경로>|--unset] [author <이름> <이메일>|--unset]   # <설정 폴더>/config.json
+leaf update [--check] [--version <태그>] [--force]
+leaf completions <bash|zsh>         # eval "$(leaf completions zsh)". read·links 는 문서 경로까지 완성
+leaf help [명령] | <명령> --help     # 종료 코드 0. 명령 없이 실행하면 도움말을 stderr 로, 종료 코드 2
+leaf connect … | connections | disconnect … | repo list|add …
+```
+
+- `leaf read`: stdout 이 터미널이면 markdown 을 ANSI 로 표시(`src/render.rs`, 외부 크레이트 없음: 헤딩, 목록·체크박스, 인용·callout,
+  코드 블록, 인라인 코드·굵게·기울임, 링크, `[[위키링크]]`, frontmatter)하고 `LEAF_PAGER` > `PAGER` > `less` 로 넘긴다
+  (`LESS` 가 없으면 `FRX`: 한 화면이면 바로 끝남). 파이프면 원문 그대로. `--raw`, `--no-pager`, `NO_COLOR` 지원.
+- 커밋 작성자: `LEAF_AUTHOR_NAME`/`LEAF_AUTHOR_EMAIL` > `leaf config author` > 저장소 `.git/config` 의 user.name/email > `Leaf <leaf@localhost>`
+  (전역 `~/.gitconfig` 는 읽지 않는다).
+- 테스트: `cli/tests/git_cmds.rs`(로컬 bare 원격으로 status·commit·sync·config vault·도움말), `src/update.rs`(버전 비교, 체크섬, tar, 원자적 교체, 권한 없음).
 
 ## git 서비스 연결 (선택 사항)
 

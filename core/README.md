@@ -107,6 +107,13 @@ Rust 핵심 라이브러리 `leaf-core` (볼트 스캔, 위키링크, 검색, gi
 `push` 가 원격이 앞서 있어 거절되면 `rejected`(이전의 `conflict` 에서 바뀜).
 빈 원격: 원격에 현재 브랜치가 없으면 pull 은 `up_to_date` 로 건너뛰고 push 로 브랜치를 만들며 upstream 을 설정한다. 빈 저장소를 clone 하면 성공하고 로컬 브랜치는 `main`(HEAD 가 가리키는 아직 없는 브랜치). 커밋 없는 로컬에 원격이 이미 내용을 가지면 pull 이 원격 브랜치를 체크아웃한다(겹치는 untracked 파일은 `local_changes`).
 
+## 경로만 커밋 `git::commit_paths(dir, message, paths, author) -> String` — 2026-12-07
+
+- `paths` 는 볼트 상대경로(`/` 구분). 폴더면 그 아래 전부. 인덱스를 HEAD 로 되돌린 뒤 경로에 맞는 추가·수정·삭제만 담아 커밋한다.
+  다른 파일의 변경은 작업 트리에 그대로 남는다(미리 stage 해 둔 것은 unstage 된다. Leaf 는 stage 를 쓰지 않는다).
+- 맞는 변경이 없으면 `nothing_to_commit`. `paths` 가 비면 `commit_all` 과 같다. author 규칙도 `commit_all` 과 같다.
+- CLI `leaf commit -m 메시지 [경로...]` 가 쓴다.
+
 ## clone 진행·원격 확인 (`git::clone_with_progress`, `fetch`, `check_remote`) — 2026-12-06
 
 - `clone_with_progress(url, dest, cred, &mut |p: CloneProgress| -> bool)`: `CloneProgress` 는 `Receiving{received_objects, total_objects, received_bytes}` → `Resolving{indexed_deltas, total_deltas}` → `Checkout{done, total}` (iOS `GitProgress` 와 같은 단계). JSON 은 `{"stage":"receiving", ...}`.

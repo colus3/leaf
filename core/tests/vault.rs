@@ -472,3 +472,38 @@ fn 빈_clone_뒤_원격에_생긴_브랜치를_받는다() {
     assert!(a.join("x.md").exists());
     assert_eq!(git::status(&a).unwrap().branch.as_deref(), Some("main"));
 }
+
+#[test]
+fn git_commit_paths_일부만() {
+    let tmp = tempfile::tempdir().unwrap();
+    let a = tmp.path().join("a");
+    git2::Repository::init(&a).unwrap();
+    std::fs::create_dir_all(a.join("notes")).unwrap();
+    std::fs::write(a.join("index.md"), "# home\n").unwrap();
+    std::fs::write(a.join("notes/one.md"), "1\n").unwrap();
+    std::fs::write(a.join("notes/two.md"), "2\n").unwrap();
+    std::fs::write(a.join("log.md"), "log\n").unwrap();
+
+    // 첫 커밋(HEAD 없음)도 경로만
+    git::commit_paths(&a, "home", &["index.md".into()], Some(("t", "t@t"))).unwrap();
+    let st = git::status(&a).unwrap();
+    assert_eq!(st.entries.len(), 3, "{:?}", st.entries);
+
+    // 폴더 경로는 그 아래 전부
+    git::commit_paths(&a, "notes", &["notes".into()], Some(("t", "t@t"))).unwrap();
+    let left: Vec<_> = git::status(&a).unwrap().entries.into_iter().map(|e| e.path).collect();
+    assert_eq!(left, vec!["log.md".to_string()]);
+
+    // 맞는 변경이 없으면 NothingToCommit, 다른 변경은 그대로
+    assert_eq!(git::commit_paths(&a, "x", &["notes".into()], None).unwrap_err().kind, ErrorKind::NothingToCommit);
+
+    // 삭제도 반영
+    std::fs::remove_file(a.join("notes/one.md")).unwrap();
+    git::commit_paths(&a, "rm", &["notes/one.md".into()], None).unwrap();
+    let left: Vec<_> = git::status(&a).unwrap().entries.into_iter().map(|e| e.path).collect();
+    assert_eq!(left, vec!["log.md".to_string()]);
+
+    // 빈 목록은 commit_all
+    git::commit_paths(&a, "all", &[], None).unwrap();
+    assert!(git::status(&a).unwrap().entries.is_empty());
+}

@@ -11,6 +11,11 @@ path = "src/main.rs"
 leaf-core = { path = "../core" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+# leaf update: core 와 같은 ureq(native-tls) 설정, tar.gz 해제, SHA-256 검증
+ureq = { version = "3", default-features = false, features = ["native-tls-no-default"] }
+flate2 = "1"
+tar = { version = "0.4", default-features = false }
+sha2 = "0.10"
 
 # 토큰 저장: OS 보안 저장소. Linux 는 secret-service(D-Bus)가 없으면 권한 600 파일로 대신한다 (src/store.rs).
 [target.'cfg(target_os = "macos")'.dependencies]
@@ -24,3 +29,4 @@ keyring = { version = "3", features = ["sync-secret-service", "crypto-rust", "ve
 
 [dev-dependencies]
 tempfile = "3"
+git2 = { version = "0.20", default-features = false }

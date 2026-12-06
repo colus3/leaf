@@ -391,6 +391,51 @@ pub fn commit_all(dir: impl AsRef<Path>, message: &str, author: Option<(&str, &s
     Ok(id.to_string())
 }
 
+/// 주어진 경로(볼트 상대, `/` 구분. 폴더면 그 아래 전부)의 변경만 커밋한다. 반환값은 커밋 id (hex).
+/// - 인덱스를 HEAD 로 되돌린 뒤 경로에 맞는 변경(추가·수정·삭제)만 담는다. 다른 파일의 변경은 작업 트리에 그대로 남는다.
+/// - 경로에 맞는 변경이 없으면 `NothingToCommit`. paths 가 비면 `commit_all` 과 같다.
+/// - author 규칙은 `commit_all` 과 같다.
+pub fn commit_paths(dir: impl AsRef<Path>, message: &str, paths: &[String], author: Option<(&str, &str)>) -> Result<String> {
+    if paths.is_empty() {
+        return commit_all(dir, message, author);
+    }
+    isolate_config();
+    let repo = Repository::open(dir)?;
+    let parent = repo.head().ok().and_then(|h| h.peel_to_commit().ok());
+    let mut index = repo.index()?;
+    match &parent {
+        Some(p) => index.read_tree(&p.tree()?)?,
+        None => index.clear()?,
+    }
+    // 폴더 경로는 그 아래 전부와 맞도록 `dir/*` 도 넣는다. 경로의 glob 문자는 그대로 둔다(git pathspec 과 같음).
+    let mut specs: Vec<String> = Vec::new();
+    for p in paths {
+        let p = p.trim_matches('/');
+        if p.is_empty() || p == "." {
+            specs.push("*".into());
+        } else {
+            specs.push(p.to_string());
+            specs.push(format!("{p}/*"));
+        }
+    }
+    index.add_all(specs.iter(), git2::IndexAddOption::DEFAULT, None)?;
+    index.update_all(specs.iter(), None)?; // 삭제 반영
+    let tree_id = index.write_tree()?;
+    if parent.as_ref().map(|p| p.tree_id() == tree_id).unwrap_or(index.is_empty()) {
+        // 인덱스에 쓴 내용은 HEAD 와 같으므로 디스크에 써도 되지만, 건드리지 않는다
+        return Err(LeafError::new(ErrorKind::NothingToCommit, "주어진 경로에 커밋할 변경이 없음"));
+    }
+    index.write()?;
+    let tree = repo.find_tree(tree_id)?;
+    let sig = match author {
+        Some((n, e)) => Signature::now(n, e)?,
+        None => repo.signature().or_else(|_| Signature::now("Leaf", "leaf@localhost"))?,
+    };
+    let parents: Vec<&git2::Commit> = parent.iter().collect();
+    let id = repo.commit(Some("HEAD"), &sig, &sig, message, &tree, &parents)?;
+    Ok(id.to_string())
+}
+
 /// 현재 브랜치를 origin 으로 push. 원격이 앞서 있으면 거부 에러.
 pub fn push(dir: impl AsRef<Path>, cred: Option<&Credentials>) -> Result<()> {
     isolate_config();

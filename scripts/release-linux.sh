@@ -103,19 +103,24 @@ leaf ${VERSION} — Leaf CLI (Linux ${ARCH})
 시스템 git·OpenSSL·libgit2 가 없어도 돈다 (모두 정적 포함). glibc 2.35 이상 (Ubuntu 22.04, Debian 12, RHEL 9 등).
 
 설치
-  tar xzf leaf-${VERSION}-linux-${ARCH}.tar.gz
-  sudo mv leaf-${VERSION}-linux-${ARCH}/leaf /usr/local/bin/   # 또는 ~/.local/bin 등 PATH 에 있는 폴더
-  leaf --version
+  curl -fsSL https://raw.githubusercontent.com/colus3/leaf/main/install.sh | sh
+  # 손으로: tar xzf leaf-${VERSION}-linux-${ARCH}.tar.gz && mv leaf-${VERSION}-linux-${ARCH}/leaf ~/.local/bin/
+  # 업데이트: leaf update  (쓰기 권한이 없는 곳에 두었으면 sudo leaf update)
 
-사용법
-  leaf [-C 볼트경로] ls [경로]      파일 트리
-  leaf [-C 볼트경로] read <문서>    문서 읽기 (이름 또는 경로, 위키링크 규칙)
-  leaf [-C 볼트경로] search <질의>  전체 검색
-  leaf [-C 볼트경로] links <문서>   나가는 링크와 백링크
-  leaf [-C 볼트경로] pull           git pull (fast-forward)
-  leaf [-C 볼트경로] push           git push
-  leaf [-C 볼트경로] mcp            볼트를 MCP 서버로 제공 (stdio, 읽기 전용)
-  leaf help                         전체 명령
+사용법 (볼트: -C > LEAF_VAULT > leaf config vault > 현재 폴더)
+  leaf config vault ~/wiki          기본 볼트 저장
+  leaf ls [경로]                    파일 트리
+  leaf read <문서>                  문서 읽기 (터미널이면 보기 좋게, 파이프면 원문)
+  leaf search <질의>                전체 검색
+  leaf links <문서>                 나가는 링크와 백링크
+  leaf status                       브랜치, ahead/behind, 변경 파일
+  leaf commit -m 메시지 [경로...]   커밋 (경로가 없으면 전부)
+  leaf sync [-m 메시지]             commit → pull → push
+  leaf pull / leaf push
+  leaf mcp                          볼트를 MCP 서버로 제공 (stdio, 읽기 전용)
+  leaf update                       새 버전으로 바꾸기 (--check: 확인만)
+  leaf completions <bash|zsh>       셸 자동완성
+  leaf help [명령]                  전체 명령, 명령별 도움말
 
 git 서비스 연결
   leaf connect github               브라우저 승인 (화면이 없으면 출력된 주소를 다른 기기에서 열고 코드 입력)

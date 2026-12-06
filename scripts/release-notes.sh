@@ -43,17 +43,27 @@ if has "$DMG"; then
 NOTES
 fi
 
-if has "$MAC_CLI"; then
+if has "$MAC_CLI" || has "$LINUX_X64" || has "$LINUX_ARM"; then
   cat <<NOTES
 
-### CLI 설치 (macOS)
+### CLI 설치 (Linux · macOS Apple Silicon)
+한 줄로 설치합니다. OS·아키텍처를 알아서 고르고 SHA-256 을 확인한 뒤 \`~/.local/bin/leaf\` 에 둡니다.
 \`\`\`sh
-tar xzf ${MAC_CLI}
-cd leaf-${VERSION}-apple-silicon
-xattr -d com.apple.quarantine leaf   # 서명 안 된 바이너리 허용
-mv leaf /usr/local/bin/              # 또는 PATH 에 있는 다른 폴더
-leaf -C ~/wiki ls
-claude mcp add leaf -- /usr/local/bin/leaf -C ~/wiki mcp   # Claude Code 에 MCP 서버로 등록
+curl -fsSL https://raw.githubusercontent.com/colus3/leaf/main/install.sh | sh
+\`\`\`
+- 이 버전으로: \`... | LEAF_VERSION=v${VERSION} sh\`, 시스템 전체: \`... | sudo LEAF_INSTALL_DIR=/usr/local/bin sh\`
+- 업데이트: **\`leaf update\`** (확인만: \`leaf update --check\`, 특정 버전으로: \`leaf update --version <태그>\`).
+  다른 명령을 쓸 때 하루 한 번 새 버전을 알려 줍니다. 끄려면 \`LEAF_NO_UPDATE_CHECK=1\`.
+- Linux 는 시스템 git·OpenSSL 이 없어도 됩니다 (glibc 2.35 이상). macOS 는 설치 스크립트가 quarantine 표시를 지웁니다.
+
+\`\`\`sh
+leaf config vault ~/wiki        # 기본 볼트 (-C 없이 쓰도록)
+leaf read index                 # 터미널에서 보기 좋게 (파이프면 원문)
+leaf connect github             # 화면이 없으면 출력된 주소를 다른 기기 브라우저에서 열고 코드 입력
+leaf repo add owner/wiki ~/wiki
+leaf status                     # 브랜치·변경 파일
+leaf sync -m "메모"             # commit → pull → push
+claude mcp add leaf -- ~/.local/bin/leaf -C ~/wiki mcp   # Claude Code 에 MCP 서버로 등록
 \`\`\`
 NOTES
 fi
@@ -61,24 +71,14 @@ fi
 if has "$LINUX_X64" || has "$LINUX_ARM"; then
   cat <<NOTES
 
-### CLI 설치 (Linux)
-x86_64 는 \`linux-x86_64\`, ARM64 는 \`linux-aarch64\` 파일을 받습니다. 시스템 git·OpenSSL 이 없어도 됩니다.
-\`\`\`sh
-tar xzf leaf-${VERSION}-linux-x86_64.tar.gz
-sudo mv leaf-${VERSION}-linux-x86_64/leaf /usr/local/bin/   # 또는 ~/.local/bin
-leaf -C ~/wiki ls
-leaf connect github            # 화면이 없으면 출력된 주소를 다른 기기 브라우저에서 열고 코드 입력
-leaf repo add owner/wiki ~/wiki
-claude mcp add leaf -- /usr/local/bin/leaf -C ~/wiki mcp
-\`\`\`
-토큰은 secret-service(GNOME Keyring·KWallet)가 있으면 거기에, **헤드리스 서버처럼 없으면
+Linux 토큰은 secret-service(GNOME Keyring·KWallet)가 있으면 거기에, **헤드리스 서버처럼 없으면
 \`~/.config/leaf/tokens.json\`(권한 600)** 에 저장됩니다. 항상 파일에 두려면 \`LEAF_TOKEN_STORE=file\`.
 NOTES
 fi
 
 cat <<NOTES
 
-자세한 사용법은 tar.gz 안의 README.txt 를 보세요.
+손으로 설치하려면 tar.gz 를 풀어 \`leaf\` 를 PATH 에 있는 폴더로 옮깁니다. 자세한 사용법은 tar.gz 안의 README.txt 와 \`leaf help\`.
 
 ### SHA-256
 \`\`\`
