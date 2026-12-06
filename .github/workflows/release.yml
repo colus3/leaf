@@ -1,0 +1,204 @@
+# Release: v* 태그를 push 하면 macOS(앱 + CLI)와 Linux(CLI)를 빌드해서 GitHub Release 하나로 만든다.
+#   - macos: 자체 호스트 러너에서 scripts/release-macos.sh (dmg, apple-silicon CLI)
+#   - linux: GitHub 호스트 러너에서 scripts/release-linux.sh (x86_64, aarch64 CLI). Linux GUI 는 만들지 않는다.
+#   - release: 산출물을 모아 SHA256SUMS.txt 와 본문(scripts/release-notes.sh)을 만들고 Release 를 만든다.
+#
+# 수동 실행(workflow_dispatch):
+#   - tag 를 주면 Release 를 만든다(draft 기본). 비우면 빌드 산출물(artifact)만 남긴다.
+#   - linux_only=true 면 Linux CLI 만 빌드해서 이미 있는 Release(tag)에 붙이고(--clobber),
+#     SHA256SUMS.txt 와 본문을 전체 파일 기준으로 다시 만든다. 소스는 그 태그 시점으로 빌드한다.
+#       gh workflow run release.yml -f tag=v0.3.0 -f linux_only=true
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release 태그 (예: v0.1.0). 비우면 빌드만 하고 Release 는 만들지 않는다"
+        required: false
+        default: ""
+      draft:
+        description: "초안(draft) Release 로 만들기 (linux_only 면 무시)"
+        type: boolean
+        default: true
+      linux_only:
+        description: "Linux CLI 만 빌드해서 이미 있는 Release(tag)에 붙이기"
+        type: boolean
+        default: false
+
+permissions:
+  contents: write # Release 생성·파일 첨부
+
+concurrency:
+  group: release-${{ github.event_name == 'push' && github.ref_name || inputs.tag || github.ref }}
+  cancel-in-progress: false
+
+env:
+  RELEASE_TAG: ${{ github.event_name == 'push' && github.ref_name || inputs.tag }}
+
+jobs:
+  macos:
+    # push 이벤트에는 inputs 가 없어 linux_only 는 거짓이 된다.
+    if: ${{ !inputs.linux_only }}
+    # 이 Mac(Apple Silicon)에 띄운 자체 호스트 러너 (~/actions-runner-leaf, LaunchAgent).
+    # 비공개 저장소에서 GitHub 호스트 macOS 러너는 사용 시간을 10배로 차감하므로 쓰지 않는다.
+    runs-on: [self-hosted, macOS, ARM64, leaf]
+    timeout-minutes: 60
+    env:
+      OUT_DIR: ${{ github.workspace }}/target/release-macos
+    steps:
+      - uses: actions/checkout@v4
+
+      # 자체 호스트 러너는 이 Mac의 node·cargo(mise)를 그대로 쓴다.
+      # rustup default 등 전역 도구 설정을 바꾸지 않는다 (같은 사용자로 다른 프로젝트 러너도 돈다).
+      # Rust 빌드 캐시는 러너 작업 폴더의 target/ 이 실행 사이에 남아 있어 따로 두지 않는다.
+      - name: 도구 확인
+        run: |
+          node --version
+          cargo --version
+          rustup target list --installed | grep -qx aarch64-apple-darwin
+
+      - name: 빌드 (dmg + CLI)
+        run: ./scripts/release-macos.sh
+        # 서명·공증을 붙일 때 여기에 env 로 APPLE_CERTIFICATE, APPLE_CERTIFICATE_PASSWORD,
+        # APPLE_SIGNING_IDENTITY, APPLE_ID, APPLE_PASSWORD, APPLE_TEAM_ID (secrets) 를 넘긴다.
+
+      # SHA256SUMS.txt 는 release job 이 전체 파일로 다시 만든다.
+      - name: 산출물 보관
+        uses: actions/upload-artifact@v4
+        with:
+          name: leaf-macos-apple-silicon
+          path: |
+            ${{ env.OUT_DIR }}/*.dmg
+            ${{ env.OUT_DIR }}/*.tar.gz
+          if-no-files-found: error
+
+  linux:
+    name: linux (${{ matrix.arch }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # glibc 2.35 로 빌드해서 오래된 배포판에서도 돌게 한다.
+          - arch: x86_64
+            runner: ubuntu-22.04
+            experimental: false
+          # arm64 표준 러너는 2026-01 부터 비공개 저장소에서도 쓸 수 있다. 실패해도 Release 는 막지 않는다.
+          - arch: aarch64
+            runner: ubuntu-22.04-arm
+            experimental: true
+    runs-on: ${{ matrix.runner }}
+    continue-on-error: ${{ matrix.experimental }}
+    timeout-minutes: 45
+    steps:
+      - name: 입력 확인
+        if: ${{ inputs.linux_only && inputs.tag == '' }}
+        run: |
+          echo "linux_only 에는 tag 가 필요하다." >&2
+          exit 1
+
+      # 빌드 스크립트는 워크플로 커밋의 것을 쓰고(예전 태그에는 없을 수 있다),
+      # 소스는 linux_only 면 그 태그, 아니면 워크플로 커밋을 쓴다.
+      - name: 스크립트 체크아웃
+        uses: actions/checkout@v4
+        with:
+          path: ci
+          sparse-checkout: scripts
+      - name: 소스 체크아웃
+        uses: actions/checkout@v4
+        with:
+          path: src
+          ref: ${{ inputs.linux_only && inputs.tag || '' }}
+
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src
+          key: linux-${{ matrix.arch }}
+
+      # vendored OpenSSL·libgit2·libdbus 를 소스에서 빌드하므로 C 컴파일러·make·perl 만 있으면 된다.
+      # (러너 이미지에 이미 있지만 arm 이미지 차이에 대비해 확인한다)
+      - name: 빌드 도구
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq build-essential perl pkg-config binutils
+
+      - name: 빌드·smoke test
+        env:
+          LEAF_ROOT: ${{ github.workspace }}/src
+          OUT_DIR: ${{ github.workspace }}/out
+        run: ci/scripts/release-linux.sh
+
+      - name: 산출물 보관
+        uses: actions/upload-artifact@v4
+        with:
+          name: leaf-linux-${{ matrix.arch }}
+          path: out/*.tar.gz
+          if-no-files-found: error
+
+  release:
+    needs: [macos, linux]
+    # macos 는 linux_only 면 건너뛴다(skipped). linux 는 aarch64 가 실패해도 x86_64 가 되면 success.
+    if: >-
+      ${{ !cancelled() && (inputs.tag != '' || github.event_name == 'push')
+      && (needs.macos.result == 'success' || needs.macos.result == 'skipped')
+      && needs.linux.result == 'success' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      DIST: ${{ github.workspace }}/dist
+      LINUX_ONLY: ${{ inputs.linux_only && 'true' || 'false' }}
+      DRAFT: ${{ github.event_name == 'workflow_dispatch' && inputs.draft && 'true' || 'false' }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: scripts
+
+      - name: 산출물 모으기
+        uses: actions/download-artifact@v4
+        with:
+          pattern: leaf-*
+          path: dist
+          merge-multiple: true
+
+      # linux_only: 체크섬·본문을 전체 파일 기준으로 만들려고 Release 에 이미 있는 파일을 받는다.
+      # 이번에 새로 빌드한 파일은 받지 않는다(--skip-existing).
+      - name: 기존 Release 파일 받기
+        if: env.LINUX_ONLY == 'true'
+        run: |
+          gh release view "$RELEASE_TAG" >/dev/null || { echo "Release $RELEASE_TAG 가 없다." >&2; exit 1; }
+          gh release download "$RELEASE_TAG" --dir dist --skip-existing \
+            --pattern '*.dmg' --pattern '*.tar.gz' --pattern '*.zip' --pattern '*.exe' --pattern '*.msi'
+
+      - name: 체크섬·본문
+        run: |
+          VERSION="${RELEASE_TAG#v}"
+          rm -f "$DIST/SHA256SUMS.txt"
+          ( cd "$DIST" && sha256sum -- * > SHA256SUMS.txt )
+          cat "$DIST/SHA256SUMS.txt"
+          bash scripts/release-notes.sh "$VERSION" "$DIST" > "$RUNNER_TEMP/notes.md"
+          cat "$RUNNER_TEMP/notes.md"
+
+      - name: GitHub Release 생성
+        if: env.LINUX_ONLY != 'true'
+        run: |
+          VERSION="${RELEASE_TAG#v}"
+          extra=()
+          if [[ "$DRAFT" == "true" ]]; then extra+=(--draft); fi
+          # 수동 실행에서 태그가 아직 없으면 현재 커밋에 태그를 만든다 (--target).
+          gh release create "$RELEASE_TAG" \
+            --title "Leaf ${VERSION}" \
+            --notes-file "$RUNNER_TEMP/notes.md" \
+            --target "$GITHUB_SHA" \
+            "${extra[@]}" \
+            "$DIST"/*
+
+      - name: 기존 Release 에 Linux 파일 붙이기
+        if: env.LINUX_ONLY == 'true'
+        run: |
+          gh release upload "$RELEASE_TAG" --clobber "$DIST"/leaf-*-linux-*.tar.gz "$DIST/SHA256SUMS.txt"
+          gh release edit "$RELEASE_TAG" --notes-file "$RUNNER_TEMP/notes.md"

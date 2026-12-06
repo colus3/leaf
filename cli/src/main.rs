@@ -14,6 +14,7 @@ const USAGE: &str = "사용법: leaf [-C 볼트경로] <명령> [인자]
   pull             git pull (연결 또는 LEAF_GIT_USER / LEAF_GIT_TOKEN 으로 인증)
   push             git push (현재 브랜치, pull 과 같은 인증. 원격에 브랜치가 없으면 새로 만든다)
   mcp              볼트를 MCP 서버로 제공 (stdio, 읽기 전용)
+  --version        버전 출력
 git 서비스 연결 (선택 사항):
   connect <github|gitlab|bitbucket|git> [--host H] [--token] [--user U] [--client-id ID] [--no-browser]
   connections                       연결 목록 (별칭 accounts)
@@ -51,6 +52,10 @@ fn run() -> Result<(), String> {
         "repo" => return connect::repo(rest),
         "help" | "-h" | "--help" => {
             println!("{USAGE}");
+            return Ok(());
+        }
+        "version" | "-V" | "--version" => {
+            println!("leaf {}", env!("CARGO_PKG_VERSION"));
             return Ok(());
         }
         _ => {}
