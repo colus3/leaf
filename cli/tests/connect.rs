@@ -50,7 +50,8 @@ fn 토큰_연결_목록_해제() {
 #[test]
 fn client_id_없으면_안내() {
     let tmp = tempfile::tempdir().unwrap();
-    let (ok, out) = leaf(&tmp.path().join("cfg"), tmp.path(), &["connect", "github", "--no-browser"], "");
+    // github.com 은 내장 client_id 가 있어 실제 Device Flow 로 가므로, 내장 값이 없는 Enterprise 호스트로 확인한다
+    let (ok, out) = leaf(&tmp.path().join("cfg"), tmp.path(), &["connect", "github", "--host", "ghe.example.com", "--no-browser"], "");
     assert!(!ok);
     assert!(out.contains("client_id") && out.contains("--token"), "{out}");
 }
@@ -72,6 +73,36 @@ fn 연결_없이_로컬_저장소_등록과_pull() {
     // owner/name 은 연결이 있어야 한다
     let (ok, out) = leaf(&cfg, tmp.path(), &["repo", "add", "me/wiki"], "");
     assert!(!ok && out.contains("URL"), "{out}");
+}
+
+#[test]
+fn 빈_원격에_첫_push_와_거절_안내() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg = tmp.path().join("cfg");
+    git(tmp.path(), &["init", "-q", "--bare", "src.git"]);
+    let url = format!("file://{}", tmp.path().join("src.git").display());
+    let (ok, out) = leaf(&cfg, tmp.path(), &["repo", "add", &url, "a"], "");
+    assert!(ok, "{out}");
+    let a = tmp.path().join("a");
+    std::fs::write(a.join("index.md"), "# 홈\n").unwrap();
+    git(&a, &["add", "index.md"]);
+    git(&a, &["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "첫 커밋"]);
+    // 원격에 브랜치가 없는 첫 push
+    let (ok, out) = leaf(&cfg, tmp.path(), &["-C", "a", "push"], "");
+    assert!(ok && out.contains("push 완료"), "{out}");
+    let (ok, _) = leaf(&cfg, tmp.path(), &["repo", "add", &url, "b"], "");
+    assert!(ok);
+    // a 가 먼저 push 하면 b 의 push 는 거절되고 pull 을 안내한다
+    std::fs::write(a.join("log.md"), "a\n").unwrap();
+    git(&a, &["add", "log.md"]);
+    git(&a, &["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "a"]);
+    assert!(leaf(&cfg, tmp.path(), &["-C", "a", "push"], "").0);
+    let b = tmp.path().join("b");
+    std::fs::write(b.join("note.md"), "b\n").unwrap();
+    git(&b, &["add", "note.md"]);
+    git(&b, &["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "b"]);
+    let (ok, out) = leaf(&cfg, tmp.path(), &["-C", "b", "push"], "");
+    assert!(!ok && out.contains("leaf pull"), "{out}");
 }
 
 fn git(dir: &std::path::Path, args: &[&str]) {

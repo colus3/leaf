@@ -12,6 +12,7 @@ const USAGE: &str = "사용법: leaf [-C 볼트경로] <명령> [인자]
   search <질의>    전체 검색
   links <문서>     나가는 링크와 백링크
   pull             git pull (연결 또는 LEAF_GIT_USER / LEAF_GIT_TOKEN 으로 인증)
+  push             git push (현재 브랜치, pull 과 같은 인증. 원격에 브랜치가 없으면 새로 만든다)
   mcp              볼트를 MCP 서버로 제공 (stdio, 읽기 전용)
 git 서비스 연결 (선택 사항):
   connect <github|gitlab|bitbucket|git> [--host H] [--token] [--user U] [--client-id ID] [--no-browser]
@@ -97,6 +98,16 @@ fn run() -> Result<(), String> {
             let cred = connect::credentials_for_repo(std::path::Path::new(&root))?;
             let out = leaf_core::git::pull(&root, cred.as_ref()).map_err(|e| e.to_string())?;
             println!("{out:?}");
+        }
+        "push" => {
+            let cred = connect::credentials_for_repo(std::path::Path::new(&root))?;
+            match leaf_core::git::push(&root, cred.as_ref()) {
+                Ok(()) => println!("push 완료"),
+                Err(e) if e.kind == leaf_core::ErrorKind::Rejected => {
+                    return Err(format!("{e}\n원격에 새 커밋이 있습니다. 먼저 leaf pull 한 뒤 다시 push 하세요."));
+                }
+                Err(e) => return Err(e.to_string()),
+            }
         }
         _ => return Err(USAGE.into()),
     }
