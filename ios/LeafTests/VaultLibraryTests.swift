@@ -42,7 +42,7 @@ struct VaultLibraryTests {
 
     @Test func remoteLabels() {
         #expect(VaultLibrary.remoteLabel(nil) == "로컬 폴더")
-        #expect(VaultLibrary.remoteLabel("https://gitlab.chemtopia.net/donghwan.lee/llm-wiki.git") == "gitlab.chemtopia.net/donghwan.lee/llm-wiki")
+        #expect(VaultLibrary.remoteLabel("https://gitlab.example.com/team/llm-wiki.git") == "gitlab.example.com/team/llm-wiki")
         #expect(VaultLibrary.remoteLabel("https://github.com/colus3/llm-wiki.git") == "github.com/colus3/llm-wiki")
         #expect(VaultLibrary.remoteLabel("https://gitlab.com/a/b/c") == "gitlab.com/a/b/c")
         #expect(VaultLibrary.defaultName(forRemote: "https://gitlab.com/a/llm-wiki.git") == "llm-wiki")
