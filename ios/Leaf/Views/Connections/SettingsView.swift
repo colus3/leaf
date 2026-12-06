@@ -115,7 +115,10 @@ struct ConnectionDetailView: View {
                 LabeledContent("git 사용자명", value: c.gitUsername)
                 if let exp = record?.tokens.expiresAt {
                     LabeledContent("토큰 만료") {
-                        Text(Date(timeIntervalSince1970: TimeInterval(exp)), style: .relative)
+                        // Text(style: .relative)는 기기 언어를 따라 "1 hr, 58 min"처럼 나올 수 있어 직접 한국어로 만든다.
+                        TimelineView(.periodic(from: .now, by: 30)) { context in
+                            Text(TokenExpiryText.string(until: Date(timeIntervalSince1970: TimeInterval(exp)), now: context.date))
+                        }
                     }
                 }
             }
@@ -170,5 +173,28 @@ struct ConnectionDetailView: View {
             ConnectServiceView(start: start) { _ in workspace.sync.connectionsChanged() }
                 .tint(LeafColor.accent)
         }
+    }
+}
+
+/// 토큰 만료까지 남은 시간을 한국어로: "1시간 58분 후", "3일 2시간 후", "만료됨 (5분 전)"
+enum TokenExpiryText {
+    static func string(until expiry: Date, now: Date = Date()) -> String {
+        let remaining = Int(expiry.timeIntervalSince(now).rounded(.down))
+        if remaining <= 0 {
+            let ago = -remaining
+            return ago < 60 ? "만료됨" : "만료됨 (\(span(ago)) 전)"
+        }
+        if remaining < 60 { return "1분 이내" }
+        return "\(span(remaining)) 후"
+    }
+
+    /// 큰 단위 두 개까지만 보인다 (0인 작은 단위는 뺀다). 60초 이상에서만 부른다.
+    static func span(_ seconds: Int) -> String {
+        let days = seconds / 86_400
+        let hours = seconds % 86_400 / 3_600
+        let minutes = seconds % 3_600 / 60
+        if days > 0 { return hours > 0 ? "\(days)일 \(hours)시간" : "\(days)일" }
+        if hours > 0 { return minutes > 0 ? "\(hours)시간 \(minutes)분" : "\(hours)시간" }
+        return "\(minutes)분"
     }
 }

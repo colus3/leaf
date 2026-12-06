@@ -493,32 +493,49 @@ enum LeafGit {
     }
 
     private static func lastErrorMessage() -> String {
-        git_error_last().map { String(cString: $0.pointee.message) } ?? "알 수 없는 git 오류"
+        git_error_last().map { String(cString: $0.pointee.message) } ?? ""
+    }
+
+    /// libgit2 오류 메시지에서 사용자에게 의미 없는 잡음을 뺀다.
+    /// 예: 인증 실패 뒤 libgit2가 선택 설정을 찾다가 남기는 "config value 'http.followRedirects' was not found"가
+    /// 진짜 원인 대신 마지막 오류로 남는다.
+    static func cleanErrorDetail(_ detail: String) -> String {
+        detail
+            .replacingOccurrences(of: #"config value '[^']*' was not found"#, with: "", options: .regularExpression)
+            .trimmingCharacters(in: CharacterSet(charactersIn: " \t\n;:,."))
+    }
+
+    /// 오류 문구 뒤에 libgit2 세부 내용을 괄호로 붙인다. 잡음뿐이면 붙이지 않는다.
+    static func withDetail(_ message: String, _ detail: String) -> String {
+        detail.isEmpty ? message : "\(message) (\(detail))"
     }
 
     private static func check(_ code: Int32, message: String? = nil, auth: AuthContext? = nil) throws {
         guard code < 0 else { return }
-        let detail = lastErrorMessage()
-        let lower = detail.lowercased()
+        let raw = lastErrorMessage()
+        let detail = cleanErrorDetail(raw)
+        let lower = raw.lowercased()
         let klass = git_error_last().map { Int32($0.pointee.klass) } ?? 0
 
         // core와 같은 분류: auth(401/403, 인증 실패, 토큰 만료) / network(DNS, 연결 거부, 타임아웃, TLS, 오프라인) / 그 외
+        // 인증 오류 문구는 원격·연결을 아는 화면(SyncModel)에서 연결 모델에 맞게 다시 쓴다. libgit2 세부 내용은 붙이지 않는다.
         let isAuth = code == GIT_EAUTH.rawValue
             || (auth?.attempts ?? 0) > 1
             || ["401", "403", "authentication", "unauthorized", "forbidden", "credentials"].contains { lower.contains($0) }
         if isAuth {
             if auth?.hasCredentials == true {
-                throw GitError("인증에 실패했습니다. 사용자 이름과 토큰(PAT) 권한·만료를 확인하세요. (\(detail))", kind: .authentication)
+                throw GitError("인증에 실패했습니다. 계정을 다시 연결하세요.", kind: .authentication)
             }
-            throw GitError("인증이 필요합니다. 토큰(PAT)을 입력하세요. (\(detail))", kind: .authentication)
+            throw GitError("이 저장소에 연결된 계정이 없습니다. 계정을 연결하세요.", kind: .authentication)
         }
         let networkWords = ["resolve", "timed out", "timeout", "connection refused", "could not connect", "failed to connect",
                             "offline", "network", "ssl", "tls", "certificate", "hostname", "unreachable"]
         if klass == GIT_ERROR_NET.rawValue || klass == GIT_ERROR_SSL.rawValue
             || networkWords.contains(where: { lower.contains($0) }) {
-            throw GitError("원격에 연결하지 못했습니다. 네트워크를 확인하세요. (\(detail))", kind: .network)
+            throw GitError(withDetail("원격에 연결하지 못했습니다. 네트워크를 확인하세요.", detail), kind: .network)
         }
-        throw GitError(message.map { "\($0) (\(detail))" } ?? detail)
+        if let message { throw GitError(withDetail(message, detail)) }
+        throw GitError(detail.isEmpty ? "알 수 없는 git 오류" : detail)
     }
 }
 

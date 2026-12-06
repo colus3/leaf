@@ -159,6 +159,36 @@ final class SyncModel {
         }
     }
 
+    /// git 인증 실패를 지금의 연결 모델에 맞는 문구로 바꾼다.
+    /// - 원격 호스트에 맞는 연결이 없으면: 계정을 연결하라고 안내한다.
+    /// - 연결은 있는데 실패하면: 그 연결 이름과 함께 다시 연결(토큰 연결은 토큰 바꾸기)을 안내한다.
+    nonisolated static func authFailureMessage(remote: String?, connection: GitConnection?) -> String {
+        guard let c = connection else {
+            let host = remote.map { GitRemote.provider(for: $0).host } ?? ""
+            let target = host.isEmpty ? "이 저장소" : "이 저장소(\(host))"
+            return "\(target)에 연결된 계정이 없습니다. 계정을 연결하세요."
+        }
+        switch (c.method, c.service) {
+        case (.token, _):
+            return "\(c.title) 인증 실패 — 토큰을 바꾸세요."
+        case (.oauth, .github):
+            // GitHub App 연결은 앱에 저장소를 추가하지 않아도 같은 인증 오류가 난다.
+            return "\(c.title) 인증 실패 — 다시 연결하거나 Leaf Wiki 앱에 이 저장소를 추가하세요."
+        case (.oauth, _):
+            return "\(c.title) 인증 실패 — 다시 연결하세요."
+        }
+    }
+
+    /// git 작업의 인증 오류에 이 볼트의 원격·연결을 반영한다. 다른 오류는 그대로 둔다.
+    private func describingAuth(_ error: GitError, root: URL) async -> GitError {
+        guard error.kind == .authentication else { return error }
+        let (remote, preferred) = await Task.detached(priority: .userInitiated) {
+            (LeafGit.remoteURL(at: root), LeafGit.repoConnection(at: root))
+        }.value
+        let connection = remote.flatMap { connections.connection(forRemote: $0, preferred: preferred) }
+        return GitError(Self.authFailureMessage(remote: remote, connection: connection), kind: .authentication, files: error.files)
+    }
+
     // MARK: - 상태
 
     /// 볼트가 바뀌거나 파일이 바뀌었을 때 상태를 다시 읽는다.
@@ -272,11 +302,15 @@ final class SyncModel {
             do throws(GitError) {
                 // 연결 토큰이 만료가 가까우면 여기서 갱신한다 (네트워크). 실패하면 git 작업 없이 끝낸다.
                 let credentials = needsCredentials ? try await resolveCredentials(root) : nil
-                outcome = await Task.detached(priority: .userInitiated) { () -> Result<String, GitError> in
+                let result = await Task.detached(priority: .userInitiated) { () -> Result<String, GitError> in
                     do { return .success(try work(credentials)) }
                     catch let error as GitError { return .failure(error) }
                     catch { return .failure(GitError(error.localizedDescription)) }
                 }.value
+                switch result {
+                case .success: outcome = result
+                case .failure(let error): outcome = .failure(await describingAuth(error, root: root))
+                }
             } catch {
                 outcome = .failure(error)
             }
@@ -436,7 +470,7 @@ final class SyncModel {
                 break // 빈 원격: 첫 push 전이라 받을 것이 없다
             case .authentication, .rejected:
                 let reason = error.kind == .authentication
-                    ? (needsReconnect ? "다시 연결 필요" : "인증 필요")
+                    ? (status?.remoteURL != nil && connection == nil ? "계정 연결 필요" : needsReconnect ? "다시 연결 필요" : "인증 필요")
                     : "원격에 새 변경이 있음"
                 autoFailure = AutoSyncFailure(action: action, kind: error.kind, reason: reason)
                 if !didToastFailure {
