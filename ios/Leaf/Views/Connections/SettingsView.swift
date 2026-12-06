@@ -1,11 +1,12 @@
 import SwiftUI
 
-/// 설정: 연결된 서비스, iCloud 공유.
+/// 설정: 연결된 서비스, iCloud 공유, 표시.
 struct SettingsView: View {
     @Environment(ConnectionStore.self) private var store
     @Environment(Workspace.self) private var workspace
     @Environment(\.dismiss) private var dismiss
     @State private var connectStart: ConnectStart?
+    @AppStorage(Workspace.treeTitlesKey) private var treeTitles = false
 
     var body: some View {
         @Bindable var store = store
@@ -34,6 +35,18 @@ struct SettingsView: View {
                     Toggle("iCloud로 연결 공유", isOn: $store.shareViaICloud)
                 } footer: {
                     Text("켜 두면 연결이 iCloud 키체인으로 같은 Apple ID의 iPhone·iPad에 옮겨 가서 한 번만 연결하면 됩니다(설정 → Apple ID → iCloud → 암호 및 키체인이 켜져 있어야 합니다). 한 기기에서 연결을 해제하면 모든 기기에서 해제됩니다. 끄면 연결이 이 기기에만 남고 다른 기기에서는 사라집니다.")
+                }
+                Section {
+                    Picker("사이드바 트리에 표시할 이름", selection: $treeTitles) {
+                        Text("파일명").tag(false)
+                        Text("문서 제목").tag(true)
+                    }
+                    .pickerStyle(.segmented)
+                    .accessibilityIdentifier("settings-tree-titles")
+                } header: {
+                    Text("표시")
+                } footer: {
+                    Text("문서 제목은 frontmatter의 title, 없으면 첫 번째 # 제목입니다. 제목이 없는 문서와 markdown이 아닌 파일은 파일명으로 보입니다.")
                 }
             }
             .navigationTitle("설정")

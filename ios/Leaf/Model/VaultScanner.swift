@@ -14,6 +14,8 @@ struct VaultSnapshot: Sendable {
     var backlinks: [URL: [Backlink]] = [:]
     /// frontmatter aliases 원문 (렌더러 window.LEAF.aliases용, 중복 제거·정렬)
     var aliasNames: [String] = []
+    /// markdown 문서 제목 (사이드바 트리의 "문서 제목" 표시용). 제목이 없는 문서는 들어 있지 않다.
+    var titles: [URL: String] = [:]
 }
 
 /// 다른 문서가 이 문서를 가리키는 링크 하나
@@ -58,6 +60,7 @@ enum VaultScanner {
         }
         loadTexts(into: &snapshot)
         addAliases(into: &snapshot)
+        loadTitles(into: &snapshot)
         snapshot.backlinks = buildBacklinks(snapshot, rootPath: rootPath)
         return snapshot
     }
@@ -77,6 +80,74 @@ enum VaultScanner {
                 continue
             }
         }
+    }
+
+    // MARK: - 문서 제목
+
+    /// 제목을 찾을 때 보는 문서 앞부분 길이. 제목은 보통 맨 앞에 있으므로 이 안에서 못 찾으면 없는 것으로 본다.
+    static let titleScanLimit = 8 * 1024
+
+    /// 스캔할 때 한 번만 계산한다. 본문 인덱스(texts)에 이미 읽은 내용을 쓰고,
+    /// 너무 커서 인덱스에 없는 문서만 앞부분을 따로 읽는다.
+    private static func loadTitles(into snapshot: inout VaultSnapshot) {
+        for file in snapshot.files where file.kind == .markdown {
+            let text: String
+            if let indexed = snapshot.texts[file.url] {
+                text = String(indexed.prefix(titleScanLimit))
+            } else if let handle = try? FileHandle(forReadingFrom: file.url) {
+                defer { try? handle.close() }
+                guard let data = try? handle.read(upToCount: titleScanLimit) else { continue }
+                // 잘린 끝의 UTF-8 조각은 대체 문자가 되지만 제목 줄에는 영향이 없다.
+                text = String(decoding: data, as: UTF8.self)
+            } else {
+                continue
+            }
+            if let title = title(in: text) { snapshot.titles[file.url] = title }
+        }
+    }
+
+    /// 문서 제목: frontmatter `title:` → 첫 `# h1`(코드 블록 안의 `#` 무시) → nil (호출 쪽이 파일명을 쓴다).
+    /// 규칙은 core `core/src/title.rs`의 `extract_title`과 같다.
+    static func title(in raw: String) -> String? {
+        var text = raw
+        if text.hasPrefix("\u{FEFF}") { text.removeFirst() }
+        // Swift는 "\r\n"을 한 Character로 보므로 먼저 "\n"으로 바꾼 뒤 줄로 나눈다.
+        let lines = text.replacingOccurrences(of: "\r\n", with: "\n").split(separator: "\n", omittingEmptySubsequences: false)
+
+        var bodyStart = 0
+        if lines.first == "---", lines.count > 1 {
+            if let close = lines.indices.dropFirst().first(where: { lines[$0].trimmingTrailingWhitespace == "---" }) {
+                for line in lines[1..<close] where line.hasPrefix("title:") {
+                    // core와 같이 앞뒤 따옴표를 모두 벗긴다.
+                    let quotes = CharacterSet(charactersIn: "\"'")
+                    let value = line.dropFirst("title:".count).trimmingCharacters(in: .whitespaces)
+                        .trimmingCharacters(in: quotes).trimmingCharacters(in: .whitespaces)
+                    if !value.isEmpty { return value }
+                }
+                bodyStart = close + 1
+            }
+        }
+
+        var fence: Character?
+        for line in lines.dropFirst(bodyStart) {
+            let trimmed = line.drop(while: { $0 == " " || $0 == "\t" })
+            if let marker = fence {
+                if trimmed.hasPrefix(String(repeating: marker, count: 3)) { fence = nil }
+                continue
+            }
+            if trimmed.hasPrefix("```") || trimmed.hasPrefix("~~~") {
+                fence = trimmed.first
+                continue
+            }
+            // 들여쓰기 4칸 이상은 코드 블록이므로 h1이 아니다.
+            guard line.count - trimmed.count < 4 else { continue }
+            guard trimmed.hasPrefix("# ") || trimmed.hasPrefix("#\t") else { continue }
+            var heading = trimmed.dropFirst(2).trimmingCharacters(in: .whitespaces)
+            while heading.hasSuffix("#") { heading.removeLast() }
+            heading = heading.trimmingCharacters(in: .whitespaces)
+            if !heading.isEmpty { return heading }
+        }
+        return nil
     }
 
     // MARK: - frontmatter aliases
@@ -295,5 +366,13 @@ enum VaultScanner {
             if lhs.isDirectory != rhs.isDirectory { return lhs.isDirectory }
             return lhs.name.localizedStandardCompare(rhs.name) == .orderedAscending
         }
+    }
+}
+
+private extension Substring {
+    var trimmingTrailingWhitespace: Substring {
+        var s = self
+        while let last = s.last, last.isWhitespace { s = s.dropLast() }
+        return s
     }
 }

@@ -45,6 +45,8 @@ final class Workspace {
     private(set) var texts: [URL: String] = [:]
     /// frontmatter aliases 원문 (렌더러에 넘김)
     private(set) var aliasNames: [String] = []
+    /// markdown 문서 제목 (사이드바 "문서 제목" 표시용). 스캔할 때 한 번 만든다.
+    private(set) var titles: [URL: String] = [:]
     /// 볼트 파일의 상대경로 목록 (렌더러에 넘겨 없는 위키링크를 표시). 스캔할 때 한 번 만든다.
     private(set) var pagePaths: [String] = []
     /// 홈 문서 (index.md, wiki/index.md 등)
@@ -61,6 +63,8 @@ final class Workspace {
     private var scopedURL: URL?
 
     private static let bookmarkKey = "vaultBookmark"
+    /// 사이드바 트리에 문서 제목을 보여줄지 (@AppStorage 키, 기본: 파일명)
+    nonisolated static let treeTitlesKey = "sidebarTreeTitles"
     private static let homeCandidates = ["index.md", "readme.md", "home.md", "wiki/index.md", "wiki/readme.md"]
 
     var canGoBack: Bool { !backStack.isEmpty }
@@ -255,6 +259,7 @@ final class Workspace {
             linkIndex = snapshot.linkIndex
             texts = snapshot.texts
             aliasNames = snapshot.aliasNames
+            if titles != snapshot.titles { titles = snapshot.titles }
             backlinks = snapshot.backlinks
             pagePaths = snapshot.pagePaths
             (homeURL, logURL) = Self.specialDocuments(files: snapshot.files, paths: snapshot.pagePaths)

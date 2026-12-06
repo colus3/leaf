@@ -4,6 +4,8 @@ struct SidebarView: View {
     @Environment(Workspace.self) private var workspace
     @State private var query = ""
     @State private var contentHits: [SearchHit] = []
+    /// 트리에 문서 제목을 보여줄지 (설정 → 표시). 기본은 파일명.
+    @AppStorage(Workspace.treeTitlesKey) private var showsTitles = false
 
     var body: some View {
         #if DEBUG
@@ -15,8 +17,11 @@ struct SidebarView: View {
             changeKinds: changeKinds,
             logURL: workspace.logURL,
             selection: workspace.selection,
-            rootPath: workspace.rootURL?.path ?? ""
+            rootPath: workspace.rootURL?.path ?? "",
+            titles: showsTitles ? workspace.titles : nil
         )
+        // 검색 결과는 지금처럼 파일명으로 보여 준다 (트리만 제목 표시 옵션을 따른다).
+        let searchContext = context.withoutTitles
         List(selection: selection) {
             if query.isEmpty {
                 Section {} header: { vaultTitle }
@@ -34,7 +39,7 @@ struct SidebarView: View {
                 if !searchResults.isEmpty {
                     Section("파일 이름") {
                         ForEach(searchResults) { node in
-                            row(node, context, showPath: true)
+                            row(node, searchContext, showPath: true)
                         }
                     }
                 }
@@ -128,6 +133,14 @@ struct SidebarView: View {
         let logURL: URL?
         let selection: URL?
         let rootPath: String
+        /// 문서 제목 표시를 켰을 때만 넣는다 (스캔 때 만든 캐시, 행마다 파일을 읽지 않는다).
+        var titles: [URL: String]?
+
+        var withoutTitles: RowContext {
+            var copy = self
+            copy.titles = nil
+            return copy
+        }
     }
 
     private func changeColor(_ node: FileNode, _ context: RowContext) -> Color? {
@@ -171,6 +184,7 @@ struct SidebarView: View {
 
     private func displayName(_ node: FileNode, _ context: RowContext) -> String {
         if node.url == context.logURL { return "변경 기록" }
+        if node.kind == .markdown, let title = context.titles?[node.url] { return title }
         return node.kind == .markdown ? node.url.deletingPathExtension().lastPathComponent : node.name
     }
 
