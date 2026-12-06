@@ -49,7 +49,8 @@ mkdir -p "$OUT_DIR"
 rm -f "$OUT_DIR"/leaf-*-linux-*.tar.gz
 
 # ---- 1. 빌드
-cargo build --release --locked -p leaf-cli --target "$TARGET"
+# zlib도 정적 포함 (러너에 libz 개발 패키지가 있으면 libz-sys가 시스템 것을 동적 링크한다)
+LIBZ_SYS_STATIC=1 cargo build --release --locked -p leaf-cli --target "$TARGET"
 BIN="${CARGO_TARGET_DIR:-$ROOT/target}/$TARGET/release/leaf"
 [[ -x "$BIN" ]] || { echo "바이너리가 없다: $BIN" >&2; exit 1; }
 
