@@ -7,6 +7,9 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 
+mod moves;
+pub use moves::{move_entry, preview_move, ChangedFile, MoveResult, MovedPath};
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum FileKind {
@@ -220,6 +223,19 @@ impl Vault {
                 l
             })
             .collect())
+    }
+
+    /// 경로를 `map` 으로 바꾼 가상의 볼트 (디스크는 건드리지 않는다). 이동 후 링크 해석을 미리 볼 때 쓴다.
+    /// 트리(`tree`)는 비어 있다.
+    fn with_moved(&self, map: &dyn Fn(&str) -> String) -> Vault {
+        let mut files: Vec<FileNode> = self.files.iter().map(|f| FileNode { path: map(&f.path), ..f.clone() }).collect();
+        files.sort_by(|a, b| a.path.cmp(&b.path));
+        let mut aliases: Vec<(String, String)> = self.aliases.iter().map(|(a, p)| (a.clone(), map(p))).collect();
+        // collect_aliases 와 같은 순서 (안정 정렬이라 한 문서 안의 순서는 유지)
+        aliases.sort_by(|(_, a), (_, b)| a.matches('/').count().cmp(&b.matches('/').count()).then_with(|| a.to_lowercase().cmp(&b.to_lowercase())));
+        let link_index = build_link_index(&files, &aliases);
+        let path_index = files.iter().map(|f| (norm_key(&f.path), f.path.clone())).collect();
+        Vault { root: self.root.clone(), tree: Vec::new(), files, link_index, path_index, aliases }
     }
 
     /// 이 문서를 가리키는 다른 문서들 (자기 자신 제외).

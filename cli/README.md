@@ -25,6 +25,7 @@ leaf update            # 최신 Release 로 바꾸기 (--check: 확인만, --ver
 ```sh
 leaf [-C 볼트경로] <명령>     # 볼트: -C > LEAF_VAULT > leaf config vault > 현재 폴더
 leaf ls [경로] | read <문서> | search <질의> | links <문서> | mcp
+leaf mv [--no-link-update] [--dry-run] <경로> <대상폴더>   # 이동 + 링크 갱신 (core vault::move_entry). 루트는 . 또는 /
 leaf status                         # 브랜치, 원격, ahead/behind(마지막 fetch 기준), 변경 파일
 leaf commit -m 메시지 [경로...]     # 경로(폴더면 그 아래 전부)만, 없으면 전부. core git::commit_paths
 leaf sync [-m 메시지]               # commit → pull → push (core git::sync)

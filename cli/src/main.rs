@@ -99,7 +99,7 @@ fn run(mut args: Vec<String>) -> Result<Option<String>, Fail> {
 }
 
 fn vault_command(cmd: &str, rest: &[String], root: &str) -> Result<(), Fail> {
-    let known = ["ls", "read", "search", "links", "mcp", "status", "st", "commit", "sync", "pull", "push", "__complete"];
+    let known = ["ls", "read", "search", "links", "mv", "mcp", "status", "st", "commit", "sync", "pull", "push", "__complete"];
     if !known.contains(&cmd) {
         return Err(format!("알 수 없는 명령: {cmd}. 전체 명령은 leaf help").into());
     }
@@ -140,6 +140,7 @@ fn vault_command(cmd: &str, rest: &[String], root: &str) -> Result<(), Fail> {
                 println!("  {}:{}: {}", b.source, b.line, b.snippet);
             }
         }
+        "mv" => mv(&dir, rest)?,
         "mcp" => {
             // stdout 은 MCP 프로토콜 전용. 로그는 stderr 로만 쓴다.
             eprintln!("leaf mcp: 볼트 {} 제공 (stdio, 읽기 전용)", vault.root().display());
@@ -190,6 +191,51 @@ fn read(vault: &Vault, path: &str, flags: &[String]) -> Result<(), String> {
         print!("{shown}");
     } else {
         render::page(&shown);
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------- mv
+
+/// `leaf mv <경로> <대상폴더> [--no-link-update] [--dry-run]`
+fn mv(dir: &Path, args: &[String]) -> Result<(), String> {
+    let mut update_links = true;
+    let mut dry = false;
+    let mut pos = Vec::new();
+    for a in args {
+        match a.as_str() {
+            "--no-link-update" => update_links = false,
+            "--dry-run" | "-n" => dry = true,
+            s if s.starts_with('-') && s.len() > 1 => return Err(format!("알 수 없는 옵션: {s}\n{}", help::MV)),
+            s => pos.push(s),
+        }
+    }
+    let [from, to] = pos[..] else { return Err(help::MV.into()) };
+    let rel = |p: &str| -> Result<String, String> {
+        if p == "/" {
+            return Ok(String::new());
+        }
+        let r = vault_relative(dir, p)?;
+        Ok(if r == "." { String::new() } else { r })
+    };
+    let (from, to) = (rel(from)?, rel(to)?);
+    let res = if dry {
+        leaf_core::vault::preview_move(dir, &from, &to)
+    } else {
+        leaf_core::vault::move_entry(dir, &from, &to, update_links)
+    }
+    .map_err(|e| e.message)?;
+    let verb = if dry { "옮길 예정" } else { "옮김" };
+    println!("{verb}  {}{} → {}", res.from, if res.is_dir { "/" } else { "" }, res.to);
+    if !update_links && !dry {
+        println!("링크  고치지 않음 (--no-link-update)");
+    } else if res.changed_files.is_empty() {
+        println!("링크  고칠 링크 없음");
+    } else {
+        println!("링크  문서 {}개의 링크 {}개{}", res.changed_files.len(), res.total_links, if dry { " 고칠 예정" } else { " 고침" });
+        for c in &res.changed_files {
+            println!("  {} ({})", c.path, c.links);
+        }
     }
     Ok(())
 }

@@ -10,6 +10,7 @@ pub const USAGE: &str = "leaf — markdown 볼트를 터미널에서 읽고 git 
   read <문서>              문서 읽기 (이름 또는 경로, 위키링크 규칙)
   search <질의>            전체 검색
   links <문서>             나가는 링크와 백링크
+  mv <경로> <대상폴더>     파일·폴더 이동 (깨지는 링크를 고친다)
   mcp                      볼트를 MCP 서버로 제공 (stdio, 읽기 전용)
 
 git
@@ -50,6 +51,14 @@ pub const SEARCH: &str = "사용법: leaf search <질의>
 
 pub const LINKS: &str = "사용법: leaf links <문서>
 문서에서 나가는 위키링크(대상 경로, 없으면 \"(없음)\")와 이 문서를 가리키는 백링크.";
+
+pub const MV: &str = "사용법: leaf mv [--no-link-update] [--dry-run] <경로> <대상폴더>
+파일이나 폴더를 볼트 안의 다른 폴더로 옮긴다(이름은 그대로). 볼트 루트는 `.` 또는 `/`.
+이동 때문에 더는 같은 문서로 해석되지 않는 링크(상대 markdown 링크, 경로 위키링크, 동률이 바뀐 이름 위키링크)를 고친다.
+git 커밋은 하지 않는다 (leaf commit 또는 leaf sync 로).
+  --no-link-update   링크를 고치지 않고 옮기기만
+  --dry-run, -n      옮기지 않고 고칠 문서·링크 수만 보여 준다
+대상 폴더에 같은 이름이 있거나, 폴더를 자기 하위로 옮기거나, 볼트 밖·.git 경로면 거절한다.";
 
 pub const MCP: &str = "사용법: leaf [-C 볼트] mcp
 볼트를 MCP 서버(stdio, JSON-RPC, 읽기 전용)로 제공한다. stdout 은 프로토콜 전용이다.
@@ -119,6 +128,7 @@ pub fn for_command(cmd: &str) -> Option<&'static str> {
         "read" => READ,
         "search" => SEARCH,
         "links" => LINKS,
+        "mv" => MV,
         "mcp" => MCP,
         "status" | "st" => STATUS,
         "commit" => COMMIT,
@@ -137,7 +147,7 @@ pub fn for_command(cmd: &str) -> Option<&'static str> {
     })
 }
 
-pub const COMMANDS: &str = "ls read search links status commit sync pull push mcp connect connections disconnect repo config update completions help";
+pub const COMMANDS: &str = "ls read search links mv status commit sync pull push mcp connect connections disconnect repo config update completions help";
 
 pub fn completions(shell: &str) -> Result<String, String> {
     match shell {
@@ -171,6 +181,10 @@ _leaf() {
         read|links)
             local IFS=$'\n'
             COMPREPLY=( $(compgen -W "$(leaf "${vault[@]}" __complete docs 2>/dev/null) --raw --no-pager" -- "$cur") )
+            ;;
+        mv)
+            local IFS=$'\n'
+            COMPREPLY=( $(compgen -W "$(leaf "${vault[@]}" __complete paths 2>/dev/null) --no-link-update --dry-run" -- "$cur") )
             ;;
         ls|commit)
             if [[ "$prev" == "-m" ]]; then return; fi
@@ -219,6 +233,10 @@ _leaf() {
         read|links)
             items=("${(@f)$(leaf $vault __complete docs 2>/dev/null)}")
             compadd -- $items --raw --no-pager
+            ;;
+        mv)
+            items=("${(@f)$(leaf $vault __complete paths 2>/dev/null)}")
+            compadd -- $items --no-link-update --dry-run
             ;;
         ls|commit)
             [[ "${words[CURRENT-1]}" == "-m" ]] && return

@@ -29,6 +29,25 @@ pub struct Backlink {
 
 /// 코드 블록(``` / ~~~)과 인라인 코드 안의 링크는 무시한다.
 pub fn parse_wikilinks(text: &str) -> Vec<WikiLink> {
+    wikilink_spans(text).into_iter().map(|s| s.link).collect()
+}
+
+/// 원문 안의 링크 위치. `line` 은 0부터 시작하는 줄 번호(`text.split('\n')` 기준),
+/// `start..end` 는 그 줄 안의 바이트 구간 (위키링크는 대상 이름, markdown 링크는 href).
+#[derive(Debug, Clone)]
+pub(crate) struct Span {
+    pub line: usize,
+    pub start: usize,
+    pub end: usize,
+}
+
+/// 위키링크와 그 대상 이름의 위치 (링크 갱신용)
+pub(crate) struct WikiSpan {
+    pub span: Span,
+    pub link: WikiLink,
+}
+
+pub(crate) fn wikilink_spans(text: &str) -> Vec<WikiSpan> {
     let mut out = Vec::new();
     for (no, line) in text_lines(text) {
         parse_line(&line, no, &mut out);
@@ -76,6 +95,11 @@ fn text_lines(text: &str) -> Vec<(u32, String)> {
 
 /// `[텍스트](href)` 의 href 목록 (줄 번호, href). 제목(`"title"`)은 버린다.
 pub fn parse_markdown_links(text: &str) -> Vec<(u32, String)> {
+    markdown_link_spans(text).into_iter().map(|(s, href)| (s.line as u32 + 1, href)).collect()
+}
+
+/// markdown 링크 href 와 원문 위치 (링크 갱신용)
+pub(crate) fn markdown_link_spans(text: &str) -> Vec<(Span, String)> {
     let mut out = Vec::new();
     for (no, line) in text_lines(text) {
         let mut rest = line.as_str();
@@ -84,9 +108,12 @@ pub fn parse_markdown_links(text: &str) -> Vec<(u32, String)> {
             let head = &line[..offset + i];
             let after = &rest[i + 2..];
             if let (true, Some(end)) = (head.contains('['), after.find(')')) {
-                let href = after[..end].split_whitespace().next().unwrap_or("");
+                let inner = &after[..end];
+                let lead = inner.len() - inner.trim_start().len();
+                let href = inner.split_whitespace().next().unwrap_or("");
                 if !href.is_empty() {
-                    out.push((no, href.to_string()));
+                    let start = offset + i + 2 + lead;
+                    out.push((Span { line: no as usize - 1, start, end: start + href.len() }, href.to_string()));
                 }
                 offset += i + 2 + end + 1;
                 rest = &line[offset..];
@@ -117,7 +144,7 @@ pub(crate) fn percent_decode(s: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-fn parse_line(line: &str, no: u32, out: &mut Vec<WikiLink>) {
+fn parse_line(line: &str, no: u32, out: &mut Vec<WikiSpan>) {
     let b = line.as_bytes();
     let mut i = 0;
     let mut in_code = false;
@@ -134,7 +161,14 @@ fn parse_line(line: &str, no: u32, out: &mut Vec<WikiLink>) {
                     Some(len) => {
                         let inner = &line[start..start + len];
                         if !inner.is_empty() && !inner.contains('[') {
-                            out.push(make_link(inner, embed, no));
+                            let link = make_link(inner, embed, no);
+                            // 대상 이름 구간: `|`, `#` 앞부분에서 앞뒤 공백을 뺀 곳
+                            let name_end = inner.find(['|', '#']).unwrap_or(inner.len());
+                            let name = &inner[..name_end];
+                            let lead = name.len() - name.trim_start().len();
+                            let s = start + lead;
+                            let span = Span { line: no as usize - 1, start: s, end: s + name.trim().len() };
+                            out.push(WikiSpan { span, link });
                         }
                         i = start + len + 2;
                     }

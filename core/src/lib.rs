@@ -19,4 +19,4 @@ pub use git::{CloneProgress, Credentials, GitStatus, PullOutcome, RemoteCheck, S
 pub use links::{Backlink, WikiLink};
 pub use search::SearchHit;
 pub use title::extract_title;
-pub use vault::{FileKind, FileNode, Vault};
+pub use vault::{ChangedFile, FileKind, FileNode, MoveResult, MovedPath, Vault};
