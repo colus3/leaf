@@ -130,6 +130,38 @@ struct ContentView: View {
             }
         }
         .animation(.default, value: workspace.sync.toast)
+        // 문서 이동 같은 짧은 알림
+        .overlay(alignment: .bottom) {
+            if let notice = workspace.notice, workspace.sync.toast == nil {
+                Text(notice.message)
+                    .font(.callout)
+                    .foregroundStyle(LeafColor.fg)
+                    .padding(.horizontal, LeafSpace.lg)
+                    .padding(.vertical, LeafSpace.md)
+                    .background(.regularMaterial, in: Capsule())
+                    .padding(.bottom, 90)
+                    .transition(.move(edge: .bottom).combined(with: .opacity))
+                    .task(id: notice.id) {
+                        try? await Task.sleep(for: .seconds(3))
+                        if workspace.notice?.id == notice.id { workspace.notice = nil }
+                    }
+            }
+        }
+        .animation(.default, value: workspace.notice)
+        .sheet(item: $workspace.moveSourceRequest) { source in
+            MoveFolderSheet(source: source).tint(LeafColor.accent)
+        }
+        .alert(
+            "링크를 고칠까요?",
+            isPresented: Binding(get: { workspace.pendingMove != nil }, set: { if !$0 { workspace.pendingMove = nil } }),
+            presenting: workspace.pendingMove
+        ) { plan in
+            Button("옮기기") { workspace.performMove(plan, updateLinks: true) }
+            Button("링크는 그대로") { workspace.performMove(plan, updateLinks: false) }
+            Button("취소", role: .cancel) {}
+        } message: { plan in
+            Text("\(plan.documentCount)개 문서의 \(plan.linkCount)개 링크를 새 위치로 고칩니다.")
+        }
         .sheet(isPresented: $isCloneShown) { CloneView().tint(LeafColor.accent) }
         .sheet(isPresented: $workspace.isVaultListPresented) { VaultListView().tint(LeafColor.accent) }
         .sheet(isPresented: $isSettingsShown) { SettingsView().tint(LeafColor.accent) }

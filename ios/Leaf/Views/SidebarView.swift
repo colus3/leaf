@@ -6,6 +6,8 @@ struct SidebarView: View {
     @State private var contentHits: [SearchHit] = []
     /// 트리에 문서 제목을 보여줄지 (설정 → 표시). 기본은 파일명.
     @AppStorage(Workspace.treeTitlesKey) private var showsTitles = false
+    /// 끌어 온 항목이 지금 올라가 있는 폴더 (루트면 볼트 URL). 강조 표시용.
+    @State private var dropTarget: URL?
 
     var body: some View {
         #if DEBUG
@@ -105,6 +107,10 @@ struct SidebarView: View {
         .listRowInsets(EdgeInsets(top: 0, leading: LeafSpace.xs, bottom: LeafSpace.sm, trailing: 0))
         .accessibilityIdentifier("vault-switcher")
         .accessibilityHint("볼트 목록을 엽니다")
+        // 볼트 이름에 놓으면 볼트 루트로 옮긴다.
+        .background(dropTarget != nil && dropTarget == workspace.rootURL ? LeafColor.accentSoft : Color.clear,
+                    in: RoundedRectangle(cornerRadius: 6))
+        .modifier(MoveDropTarget(folder: workspace.rootURL, dropTarget: $dropTarget))
     }
 
     /// 폴더 선택은 무시하고, 파일 선택만 탐색으로 연결한다.
@@ -178,8 +184,16 @@ struct SidebarView: View {
                 .foregroundStyle(node.isDirectory ? LeafColor.accent : LeafColor.muted)
         }
         .foregroundStyle(kind.isViewable || node.isDirectory ? LeafColor.fg : LeafColor.muted)
-        .listRowBackground(node.url == context.selection ? LeafColor.accentSoft : Color.clear)
+        .listRowBackground(node.url == context.selection || node.url == dropTarget ? LeafColor.accentSoft : Color.clear)
         .tag(node.url)
+        // 행을 끌어 폴더 행이나 볼트 이름에 놓으면 옮긴다 (iPad, iPhone은 길게 눌러 끌기).
+        .draggable(node.url)
+        .modifier(MoveDropTarget(folder: node.isDirectory ? node.url : nil, dropTarget: $dropTarget))
+        .contextMenu {
+            Button("이동…", systemImage: "folder") {
+                workspace.moveSourceRequest = MoveSource(url: node.url, isDirectory: node.isDirectory)
+            }
+        }
     }
 
     private func displayName(_ node: FileNode, _ context: RowContext) -> String {
@@ -224,6 +238,28 @@ struct SidebarView: View {
             from = range.upperBound
         }
         return attributed
+    }
+}
+
+/// 사이드바 행을 놓을 수 있는 폴더. `folder`가 nil이면(파일 행) 아무것도 하지 않는다.
+private struct MoveDropTarget: ViewModifier {
+    @Environment(Workspace.self) private var workspace
+    let folder: URL?
+    @Binding var dropTarget: URL?
+
+    func body(content: Content) -> some View {
+        if let folder {
+            content.dropDestination(for: URL.self) { urls, _ in
+                // 한 번에 하나만 옮긴다 (규칙: 파일 하나나 폴더 하나).
+                guard let item = urls.first, item.isFileURL, urls.count == 1 else { return false }
+                workspace.requestMove(item, to: folder)
+                return true
+            } isTargeted: { targeted in
+                if targeted { dropTarget = folder } else if dropTarget == folder { dropTarget = nil }
+            }
+        } else {
+            content
+        }
     }
 }
 

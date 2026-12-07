@@ -26,6 +26,12 @@ final class Workspace {
     /// 없는 위키링크를 눌렀을 때 새 문서를 만들지 묻는 요청
     var newDocumentRequest: NewDocumentRequest?
     var errorMessage: String?
+    /// 짧은 알림 (문서 이동 완료 등). 몇 초 뒤 사라진다.
+    var notice: WorkspaceNotice?
+    /// "이동…"으로 폴더 고르기 시트를 띄울 항목
+    var moveSourceRequest: MoveSource?
+    /// 고칠 링크가 있어 확인을 기다리는 이동
+    var pendingMove: VaultMover.Plan?
     /// 편집 모드 (markdown/텍스트 파일에만 적용)
     var isEditing = false
     /// 값이 바뀌면 열린 편집기가 즉시 저장한다 (⌘S).
@@ -494,6 +500,92 @@ final class Workspace {
         }
     }
 
+    // MARK: - 문서 이동
+
+    /// 파일·폴더 `item`을 볼트 안의 `folder`로 옮기려 한다. 고칠 링크가 있으면 확인 창(pendingMove)을 띄우고,
+    /// 없으면 바로 옮긴다. 편집 중이면 먼저 저장한다.
+    func requestMove(_ item: URL, to folder: URL) {
+        guard let root = rootURL else { return }
+        // 볼트 밖에서 끌어 온 항목은 받지 않는다 (relativePath는 볼트 밖이면 파일명만 돌려준다).
+        func inside(_ url: URL) -> Bool {
+            let path = url.standardizedFileURL.path
+            return path == root.path || path.hasPrefix(root.path + "/")
+        }
+        guard inside(item), inside(folder) else {
+            errorMessage = "볼트 안의 항목만 옮길 수 있습니다."
+            return
+        }
+        let source = relativePath(of: item.standardizedFileURL)
+        let target = folder.standardizedFileURL.path == root.path ? "" : relativePath(of: folder.standardizedFileURL)
+        let wasEditing = isEditing
+        if wasEditing { requestSave() }
+        Task {
+            // 편집기가 저장을 끝낼 시간을 둔다 (switchVault와 같은 방식).
+            if wasEditing { try? await Task.sleep(for: .milliseconds(150)) }
+            do {
+                let plan = try await Task.detached(priority: .userInitiated) {
+                    try VaultMover.plan(root: root, source: source, toFolder: target)
+                }.value
+                guard root == rootURL else { return }
+                if plan.linkCount > 0 {
+                    pendingMove = plan
+                } else {
+                    performMove(plan, updateLinks: false)
+                }
+            } catch {
+                errorMessage = error.localizedDescription
+            }
+        }
+    }
+
+    /// 확인한 이동을 실행한다. 실행 직전에 계획을 다시 계산한다 (그사이 바뀐 내용 반영).
+    func performMove(_ plan: VaultMover.Plan, updateLinks: Bool) {
+        guard let root = rootURL else { return }
+        pendingMove = nil
+        let folder = (plan.destination as NSString).deletingLastPathComponent
+        let source = plan.source
+        let wasEditing = isEditing
+        if wasEditing { requestSave() }
+        Task {
+            if wasEditing { try? await Task.sleep(for: .milliseconds(150)) }
+            do {
+                let done = try await Task.detached(priority: .userInitiated) {
+                    try VaultMover.move(root: root, source: source, toFolder: folder, updateLinks: updateLinks)
+                }.value
+                guard root == rootURL else { return }
+                followMove(from: root.appending(path: done.source).standardizedFileURL,
+                           to: root.appending(path: done.destination).standardizedFileURL)
+                let name = (done.destination as NSString).lastPathComponent
+                let place = folder.isEmpty ? "볼트 루트" : folder
+                notice = WorkspaceNotice(message: updateLinks && done.linkCount > 0
+                    ? "‘\(name)’을 \(place)로 옮기고 링크 \(done.linkCount)개를 고쳤습니다."
+                    : "‘\(name)’을 \(place)로 옮겼습니다.")
+            } catch {
+                errorMessage = error.localizedDescription
+            }
+            rescan(forceReload: true)
+            sync.scheduleAutoPush()
+        }
+    }
+
+    /// 옮긴 항목(또는 그 안)에 있던 열린 문서·이력을 새 경로로 바꾼다.
+    private func followMove(from old: URL, to new: URL) {
+        func map(_ url: URL) -> URL {
+            let path = url.standardizedFileURL.path
+            if path == old.path { return new }
+            if path.hasPrefix(old.path + "/") { return URL(filePath: new.path + path.dropFirst(old.path.count)) }
+            return url
+        }
+        backStack = backStack.map(map)
+        forwardStack = forwardStack.map(map)
+        if let current = selection {
+            let moved = map(current)
+            if moved != current { selection = moved }
+        }
+        if let pending = untouchedNewDocument { untouchedNewDocument = (map(pending.url), pending.content) }
+        rewatch()
+    }
+
     // MARK: - 경로 변환
 
     func resolveWikilink(_ target: String) -> URL? {
@@ -565,6 +657,19 @@ struct FileStamp: Equatable {
         size = (attributes[.size] as? NSNumber)?.intValue
         inode = (attributes[.systemFileNumber] as? NSNumber)?.intValue
     }
+}
+
+/// 화면 아래에 잠깐 보이는 알림
+struct WorkspaceNotice: Identifiable, Equatable {
+    let id = UUID()
+    let message: String
+}
+
+/// "이동…"으로 옮길 항목
+struct MoveSource: Identifiable {
+    let url: URL
+    let isDirectory: Bool
+    var id: URL { url }
 }
 
 /// 없는 위키링크를 눌렀을 때의 새 문서 요청

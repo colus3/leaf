@@ -44,22 +44,11 @@ enum VaultScanner {
         let root = root.standardizedFileURL
         snapshot.tree = children(of: root, files: &snapshot.files)
 
-        // 짧은 경로가 우선하도록 정렬 후 인덱싱 (같은 이름이면 루트에 가까운 파일이 이김)
-        // 깊이가 같으면 소문자 경로 사전순으로 고정한다 (core와 동일, 정렬 안정성에 기대지 않음).
-        let sorted = snapshot.files.sorted {
-            let (l, r) = ($0.url.pathComponents.count, $1.url.pathComponents.count)
-            if l != r { return l < r }
-            return $0.url.path.lowercased() < $1.url.path.lowercased()
-        }
         let rootPath = root.standardizedFileURL.path
         snapshot.pagePaths = snapshot.files.map { relativePath(of: $0.url, rootPath: rootPath) }
-        for file in sorted {
-            for key in linkKeys(for: file.url, rootPath: rootPath) where snapshot.linkIndex[key] == nil {
-                snapshot.linkIndex[key] = file.url
-            }
-        }
         loadTexts(into: &snapshot)
-        addAliases(into: &snapshot)
+        snapshot.linkIndex = linkIndex(files: snapshot.files.map(\.url), texts: snapshot.texts, rootPath: rootPath)
+        snapshot.aliasNames = Set(snapshot.texts.filter { DocumentKind(url: $0.key) == .markdown }.values.flatMap { aliases(in: $0) }).sorted()
         loadTitles(into: &snapshot)
         snapshot.backlinks = buildBacklinks(snapshot, rootPath: rootPath)
         return snapshot
@@ -188,24 +177,30 @@ enum VaultScanner {
         return s.trimmingCharacters(in: .whitespaces)
     }
 
-    /// 별칭을 위키링크 키로 추가한다. 파일 경로·이름 키가 먼저고, 별칭끼리는 얕은 경로 → 경로 사전순.
-    private static func addAliases(into snapshot: inout VaultSnapshot) {
-        let docs = snapshot.texts.keys
-            .filter { DocumentKind(url: $0) == .markdown }
-            .sorted {
-                let (l, r) = ($0.pathComponents.count, $1.pathComponents.count)
-                if l != r { return l < r }
-                return $0.path.lowercased() < $1.path.lowercased()
-            }
-        var names = Set<String>()
-        for url in docs {
-            for alias in aliases(in: snapshot.texts[url] ?? "") {
-                names.insert(alias)
-                let key = alias.precomposedStringWithCanonicalMapping.lowercased()
-                if snapshot.linkIndex[key] == nil { snapshot.linkIndex[key] = url }
+    /// 위키링크 해석 인덱스 (소문자 키 → 파일 URL). 스캔과 문서 이동(VaultMover, 이동 뒤 상태 계산)이 함께 쓴다.
+    /// 짧은 경로가 우선하도록 정렬 후 인덱싱한다 (같은 이름이면 루트에 가까운 파일이 이김).
+    /// 깊이가 같으면 소문자 경로 사전순으로 고정한다 (core와 동일, 정렬 안정성에 기대지 않음).
+    /// 파일 경로·이름 키가 먼저고, 별칭은 비어 있는 키에만 들어간다 (별칭끼리는 얕은 경로 → 경로 사전순).
+    static func linkIndex(files: [URL], texts: [URL: String], rootPath: String) -> [String: URL] {
+        func shallowFirst(_ a: URL, _ b: URL) -> Bool {
+            let (l, r) = (a.pathComponents.count, b.pathComponents.count)
+            if l != r { return l < r }
+            return a.path.lowercased() < b.path.lowercased()
+        }
+        var index: [String: URL] = [:]
+        for url in files.sorted(by: shallowFirst) {
+            for key in linkKeys(for: url, rootPath: rootPath) where index[key] == nil {
+                index[key] = url
             }
         }
-        snapshot.aliasNames = names.sorted()
+        let docs = texts.keys.filter { DocumentKind(url: $0) == .markdown }.sorted(by: shallowFirst)
+        for url in docs {
+            for alias in aliases(in: texts[url] ?? "") {
+                let key = alias.precomposedStringWithCanonicalMapping.lowercased()
+                if index[key] == nil { index[key] = url }
+            }
+        }
+        return index
     }
 
     /// 위키링크 해석 규칙(Workspace.resolveWikilink, core와 동일): 소문자 + 공백 제거 후 `이름` 또는 `이름.md`
@@ -218,9 +213,9 @@ enum VaultScanner {
     }
 
     // [[대상]], [[대상#헤딩]], [[대상|별칭]], ![[임베드]]
-    private static let wikilinkRegex = try! NSRegularExpression(pattern: #"\[\[([^\[\]|#]+)(?:#[^\[\]|]*)?(?:\|[^\[\]]*)?\]\]"#)
-    // [텍스트](상대/경로.md#헤딩)
-    private static let markdownLinkRegex = try! NSRegularExpression(pattern: #"\[[^\]]*\]\(([^)\s]+)(?:\s+"[^"]*")?\)"#)
+    static let wikilinkRegex = try! NSRegularExpression(pattern: #"\[\[([^\[\]|#]+)(?:#[^\[\]|]*)?(?:\|[^\[\]]*)?\]\]"#)
+    // [텍스트](상대/경로.md#헤딩), [텍스트](<공백 있는 경로.md>)
+    static let markdownLinkRegex = try! NSRegularExpression(pattern: #"\[[^\]]*\]\((<[^<>\n]+>|[^)\s]+)(?:\s+"[^"]*")?\)"#)
 
     private static func buildBacklinks(_ snapshot: VaultSnapshot, rootPath: String) -> [URL: [Backlink]] {
         var result: [URL: [Backlink]] = [:]
@@ -245,6 +240,7 @@ enum VaultScanner {
             }
             for match in markdownLinkRegex.matches(in: text, range: full) where !inCode(match.range) {
                 var href = ns.substring(with: match.range(at: 1))
+                if href.hasPrefix("<"), href.hasSuffix(">") { href = String(href.dropFirst().dropLast()) }
                 if href.hasPrefix("#") || href.contains("://") || href.hasPrefix("mailto:") { continue }
                 if let hash = href.firstIndex(of: "#") { href = String(href[..<hash]) }
                 guard let decoded = href.removingPercentEncoding, !decoded.isEmpty else { continue }
@@ -261,7 +257,7 @@ enum VaultScanner {
     }
 
     /// 코드 펜스(``` / ~~~)와 인라인 코드(`...`) 범위. 이 안의 링크는 백링크로 치지 않는다.
-    private static func codeRanges(in text: String) -> [NSRange] {
+    static func codeRanges(in text: String) -> [NSRange] {
         let ns = text as NSString
         var ranges: [NSRange] = []
         var fence: (marker: Character, start: Int)?
