@@ -9,7 +9,7 @@ mod watch;
 
 use connect::ConnState;
 use recent::RecentState;
-use leaf_core::{git, Backlink, Credentials, FileNode, GitStatus, LeafError, PullOutcome, RemoteRepo, SearchHit, ServiceKind, WikiLink};
+use leaf_core::{git, Backlink, Credentials, FileNode, MoveResult, GitStatus, LeafError, PullOutcome, RemoteRepo, SearchHit, ServiceKind, WikiLink};
 use tauri::{async_runtime::spawn_blocking, AppHandle, Manager, State};
 use vault::{VaultInfo, VaultState};
 use watch::WatchState;
@@ -89,6 +89,34 @@ fn delete_file(state: State<VaultState>, path: String) -> Res<Vec<FileNode>> {
         v.delete_file(&path)?;
         v.refresh()?;
         Ok(v.tree().to_vec())
+    })
+}
+
+/// 옮기기 미리보기 (트리 drag & drop, "이동…"). 옮기지 않고 core가 고칠 링크를 계산한다.
+/// 모든 md를 읽으므로 백그라운드 스레드에서 돌린다 (볼트 잠금은 루트를 얻을 때만 쥔다).
+#[tauri::command]
+async fn move_preview(state: State<'_, VaultState>, from: String, to_dir: String) -> Res<MoveResult> {
+    let root = root_of(&state)?;
+    blocking(move || leaf_core::vault::preview_move(&root, &from, &to_dir)).await
+}
+
+#[derive(serde::Serialize)]
+struct MoveView {
+    #[serde(flatten)]
+    result: MoveResult,
+    /// 옮긴 뒤 새로 스캔한 트리
+    tree: Vec<FileNode>,
+}
+
+/// 파일·폴더를 `to_dir`("" = 볼트 맨 위)로 옮긴다. `update_links` 면 다른 문서의 링크도 새 위치로 고친다(core).
+/// 커밋은 하지 않는다 (기존 동기화 흐름이 한다).
+#[tauri::command]
+async fn move_entry(state: State<'_, VaultState>, from: String, to_dir: String, update_links: bool) -> Res<MoveView> {
+    let root = root_of(&state)?;
+    let result = blocking(move || leaf_core::vault::move_entry(&root, &from, &to_dir, update_links)).await?;
+    with_vault(&state, |v| {
+        v.refresh()?;
+        Ok(MoveView { result, tree: v.tree().to_vec() })
     })
 }
 
@@ -465,7 +493,7 @@ pub fn run() {
         })
         .register_uri_scheme_protocol("leaf", |ctx, req| scheme::handle(ctx, req))
         .invoke_handler(tauri::generate_handler![
-            initial_vault, open_vault, vault_list, vault_forget, last_vault, path_state, create_text, delete_file, vault_titles, refresh_vault, vault_tree, home_path, resolve_wikilink, resolve_relative_link, doc_title, read_text, write_text,
+            initial_vault, open_vault, vault_list, vault_forget, last_vault, path_state, create_text, delete_file, move_preview, move_entry, vault_titles, refresh_vault, vault_tree, home_path, resolve_wikilink, resolve_relative_link, doc_title, read_text, write_text,
             search, backlinks, outgoing_links,
             git_sync, git_provider,
             conn_services, conn_list, conn_token, conn_device_start, conn_device_wait, conn_device_cancel, conn_remove, conn_repos, conn_for_vault, conn_set_vault, conn_for_url, conn_migrate_legacy,

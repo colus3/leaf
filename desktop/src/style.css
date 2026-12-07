@@ -257,3 +257,22 @@ select {
 .progress .line .muted { padding: 0; }
 .remote-line { display: flex; align-items: center; gap: 8px; font-size: 13px; }
 .remote-line .u { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--leaf-muted); }
+
+/* 트리에서 끌어 옮기기 */
+body.tree-dragging, body.tree-dragging * { cursor: grabbing !important; -webkit-user-select: none; user-select: none; }
+body.tree-dragging #viewer { pointer-events: none; }
+body.tree-dragging .row:hover { background: none; }
+.row.drop-target { background: var(--leaf-accent-soft) !important; box-shadow: inset 0 0 0 1px var(--leaf-accent); }
+#tree.drop-target { box-shadow: inset 0 0 0 2px var(--leaf-accent-soft); }
+#vault-switch.drop-target { background: var(--leaf-accent-soft); box-shadow: inset 0 0 0 1px var(--leaf-accent); }
+.drag-ghost {
+  position: fixed; left: 0; top: 0; z-index: 30; pointer-events: none; max-width: 240px;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  background: var(--leaf-bg); color: var(--leaf-fg); border: 1px solid var(--leaf-border);
+  border-radius: var(--leaf-radius-md); padding: 3px 10px; box-shadow: 0 4px 14px #0003; opacity: .95;
+}
+.move-dialog { width: 420px; }
+.move-list { max-height: 300px; overflow: auto; border: 1px solid var(--leaf-border); border-radius: var(--leaf-radius-md); padding: var(--leaf-space-xs); }
+.move-item { padding: 5px 8px; border-radius: var(--leaf-radius-sm); cursor: default; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.move-item:hover { background: var(--leaf-hover); }
+.move-item.sel { background: var(--leaf-accent-soft); color: var(--leaf-accent); }

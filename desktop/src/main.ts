@@ -178,7 +178,7 @@ function shortPath(p: string): string {
 const popoverStack: (() => void)[] = [];
 
 /** 버튼 아래에 붙는 팝오버. 바깥을 누르거나 Esc를 누르면 닫힌다. */
-function popover(anchor: HTMLElement, cls: string, build: (box: HTMLElement, close: () => void) => void, onClose?: () => void) {
+function popover(anchor: HTMLElement | { x: number; y: number }, cls: string, build: (box: HTMLElement, close: () => void) => void, onClose?: () => void) {
   const scrim = document.createElement("div");
   scrim.className = "popover-scrim";
   const box = document.createElement("div");
@@ -197,8 +197,9 @@ function popover(anchor: HTMLElement, cls: string, build: (box: HTMLElement, clo
   window.addEventListener("keydown", onKey, true);
   document.body.append(scrim, box);
   build(box, close);
-  const r = anchor.getBoundingClientRect();
-  box.style.top = `${r.bottom + 4}px`;
+  // 우클릭 메뉴는 누른 자리에 띄운다
+  const r = anchor instanceof HTMLElement ? anchor.getBoundingClientRect() : { left: anchor.x, bottom: anchor.y - 4 };
+  box.style.top = `${Math.max(8, Math.min(r.bottom + 4, window.innerHeight - box.offsetHeight - 8))}px`;
   box.style.left = `${Math.max(8, Math.min(r.left, window.innerWidth - box.offsetWidth - 8))}px`;
 }
 
@@ -286,9 +287,9 @@ function renderTree() {
   el.tree.textContent = "";
   const entries = new Map<string, string>(state.git?.entries.map((e) => [e.path, e.status]) ?? []);
   // 홈과 변경 기록은 트리 맨 위에 고정한다.
-  if (state.vault?.home) el.tree.append(row(0, "홈", state.vault.home, false, undefined, entries.get(state.vault.home)));
+  if (state.vault?.home) el.tree.append(row(0, "홈", state.vault.home, false, undefined, entries.get(state.vault.home), undefined, true));
   const log = logPath();
-  if (log) el.tree.append(row(0, "변경 기록", log, false, undefined, entries.get(log)));
+  if (log) el.tree.append(row(0, "변경 기록", log, false, undefined, entries.get(log), undefined, true));
   el.tree.lastElementChild?.classList.add("pin-end");
   const walk = (nodes: FileNode[], depth: number) => {
     for (const n of nodes) {
@@ -300,11 +301,16 @@ function renderTree() {
     }
   };
   walk(state.tree, 0);
+  if (drag.active) showDropTarget(); // 끄는 중에 폴더를 펼쳐 다시 그린 경우
 }
 
-function row(depth: number, label: string, path: string, isDir: boolean, open?: boolean, gitStatus?: string, kind?: FileKind): HTMLElement {
+/** 트리 한 줄. `pinned`(맨 위의 홈·변경 기록)는 끌어 옮기지 않는다. */
+function row(depth: number, label: string, path: string, isDir: boolean, open?: boolean, gitStatus?: string, kind?: FileKind, pinned = false): HTMLElement {
   const r = document.createElement("div");
   r.className = "row" + (!isDir && state.current?.path === path ? " active" : "");
+  r.dataset.path = path;
+  if (isDir) r.dataset.dir = "1";
+  if (pinned) r.dataset.pinned = "1";
   r.style.paddingLeft = `${8 + depth * 16}px`;
   const chev = document.createElement("span");
   chev.className = "chev" + (open ? " open" : "");
@@ -331,6 +337,315 @@ function expandTo(path: string) {
   const parts = path.split("/"); parts.pop();
   let acc = "";
   for (const p of parts) { acc = acc ? `${acc}/${p}` : p; state.expanded.add(acc); }
+}
+
+// ---------------------------------------------------------------- 트리에서 문서·폴더 옮기기 (drag & drop, 우클릭 "이동…")
+// 이동과 링크 고치기는 core(`move_preview`, `move_entry` command)가 하고, 여기서는 화면과 경로 갱신만 한다.
+// HTML5 drag & drop 대신 포인터 이벤트로 직접 끈다. Tauri 창의 파일 드롭 처리(dragDropEnabled)와 부딪히지 않고
+// (Windows WebView2는 그 설정이 켜져 있으면 HTML5 drop 이벤트가 오지 않는다), 끄는 중에 트리를 다시 그려도(폴더 펼치기) 끊기지 않는다.
+
+/** core `MoveResult` (move_preview 결과). changed_files = 링크를 고칠 문서(이동 후 경로) */
+interface MovePreview {
+  from: string; to: string; is_dir: boolean;
+  moved: { from: string; to: string }[];
+  changed_files: { path: string; links: number }[];
+  total_links: number;
+}
+/** move_entry 결과: MoveResult + 옮긴 뒤 트리 */
+interface MoveOutcome extends MovePreview { tree: FileNode[] }
+
+const parentDir = (p: string) => (p.includes("/") ? p.slice(0, p.lastIndexOf("/")) : "");
+/** 놓을 수 있는 폴더인가: 자기 자신, 자기 하위, 지금 있는 폴더는 안 된다. "" = 볼트 맨 위. */
+const canMoveTo = (from: string, toDir: string) =>
+  toDir !== parentDir(from) && toDir !== from && !toDir.startsWith(`${from}/`);
+const dirLabel = (dir: string) => (dir ? `${dir}/` : "볼트 맨 위");
+
+const DRAG_THRESHOLD = 5;   // 이만큼 움직여야 끌기로 본다 (그 전에는 클릭)
+const HOVER_EXPAND_MS = 600; // 닫힌 폴더 위에 이만큼 머물면 펼친다
+const drag = {
+  from: "", label: "", isDir: false, x0: 0, y0: 0, x: 0, y: 0,
+  active: false, target: null as string | null,
+  ghost: null as HTMLElement | null,
+  hoverDir: "", hoverTimer: 0, scrollRaf: 0,
+  suppressClick: false,
+};
+
+el.tree.addEventListener("pointerdown", (e) => {
+  if (e.button !== 0 || drag.from) return;
+  const r = (e.target as HTMLElement).closest<HTMLElement>(".row");
+  if (!r?.dataset.path || r.dataset.pinned) return;
+  drag.from = r.dataset.path;
+  drag.isDir = r.dataset.dir === "1";
+  drag.label = r.querySelector(".label")?.textContent ?? baseName(drag.from);
+  drag.x0 = drag.x = e.clientX; drag.y0 = drag.y = e.clientY;
+  window.addEventListener("pointermove", onDragMove);
+  window.addEventListener("pointerup", onDragUp);
+  window.addEventListener("pointercancel", endDrag);
+  window.addEventListener("blur", endDrag);
+  window.addEventListener("keydown", onDragKey, true);
+});
+
+function onDragMove(e: PointerEvent) {
+  if (!(e.buttons & 1)) { endDrag(); return; } // 창 밖에서 버튼을 놓은 경우
+  drag.x = e.clientX; drag.y = e.clientY;
+  if (!drag.active) {
+    if (Math.hypot(drag.x - drag.x0, drag.y - drag.y0) < DRAG_THRESHOLD) return;
+    drag.active = true;
+    window.getSelection()?.removeAllRanges();
+    document.body.classList.add("tree-dragging");
+    const g = document.createElement("div");
+    g.className = "drag-ghost";
+    g.textContent = drag.label;
+    document.body.append(g);
+    drag.ghost = g;
+    autoScroll();
+  }
+  e.preventDefault();
+  drag.ghost!.style.transform = `translate(${drag.x + 12}px, ${drag.y + 10}px)`;
+  updateDropTarget();
+}
+
+/** 포인터 아래의 놓을 자리. 폴더 줄 = 그 폴더, 파일 줄 = 그 파일의 폴더, 트리 빈 곳·볼트 이름 = 볼트 맨 위. */
+function updateDropTarget() {
+  const hit = document.elementFromPoint(drag.x, drag.y) as HTMLElement | null;
+  const r = hit?.closest<HTMLElement>(".row");
+  let target: string | null = null;
+  let hoverDir = "";
+  if (r && el.tree.contains(r)) {
+    const p = r.dataset.path ?? "";
+    if (r.dataset.pinned) target = null;
+    else if (r.dataset.dir) { target = p; hoverDir = p; }
+    else target = parentDir(p);
+  } else if (hit && (hit === el.tree || el.tree.contains(hit) || hit.closest("#sidebar-head"))) {
+    target = "";
+  }
+  if (target !== null && !canMoveTo(drag.from, target)) target = null;
+  if (target !== drag.target) { drag.target = target; showDropTarget(); }
+  // 닫힌 폴더 위에 잠시 머물면 펼친다 (끄는 폴더 자신과 그 하위는 펼치지 않는다)
+  if (hoverDir !== drag.hoverDir) {
+    drag.hoverDir = hoverDir;
+    clearTimeout(drag.hoverTimer);
+    if (hoverDir && !state.expanded.has(hoverDir) && hoverDir !== drag.from && !hoverDir.startsWith(`${drag.from}/`)) {
+      drag.hoverTimer = window.setTimeout(() => {
+        if (!drag.active || drag.hoverDir !== hoverDir) return;
+        state.expanded.add(hoverDir);
+        renderTree();
+      }, HOVER_EXPAND_MS);
+    }
+  }
+}
+
+function showDropTarget() {
+  document.querySelectorAll(".drop-target").forEach((n) => n.classList.remove("drop-target"));
+  const t = drag.target;
+  if (t === null) return;
+  if (t === "") { el.tree.classList.add("drop-target"); el.vaultSwitch.classList.add("drop-target"); return; }
+  for (const r of el.tree.querySelectorAll<HTMLElement>(".row[data-dir]")) if (r.dataset.path === t) r.classList.add("drop-target");
+}
+
+/** 트리 위·아래 끝 근처에서는 트리를 스크롤한다. */
+function autoScroll() {
+  cancelAnimationFrame(drag.scrollRaf);
+  if (!drag.active) return;
+  const b = el.tree.getBoundingClientRect();
+  const EDGE = 28;
+  if (drag.x >= b.left && drag.x <= b.right) {
+    const step = drag.y < b.top + EDGE ? -8 : drag.y > b.bottom - EDGE ? 8 : 0;
+    if (step) { el.tree.scrollTop += step; updateDropTarget(); }
+  }
+  drag.scrollRaf = requestAnimationFrame(autoScroll);
+}
+
+function onDragUp(e: PointerEvent) {
+  const { active, from, target } = drag;
+  if (active) {
+    e.preventDefault();
+    drag.suppressClick = true; // 놓은 자리의 줄이 클릭으로 열리지 않게
+    window.setTimeout(() => (drag.suppressClick = false), 0);
+  }
+  endDrag();
+  if (active && target !== null) void moveEntry(from, target);
+}
+
+function onDragKey(e: KeyboardEvent) {
+  if (e.key === "Escape" && drag.active) { e.preventDefault(); e.stopPropagation(); endDrag(); }
+}
+
+function endDrag() {
+  window.removeEventListener("pointermove", onDragMove);
+  window.removeEventListener("pointerup", onDragUp);
+  window.removeEventListener("pointercancel", endDrag);
+  window.removeEventListener("blur", endDrag);
+  window.removeEventListener("keydown", onDragKey, true);
+  clearTimeout(drag.hoverTimer);
+  cancelAnimationFrame(drag.scrollRaf);
+  drag.ghost?.remove();
+  document.body.classList.remove("tree-dragging");
+  Object.assign(drag, { from: "", active: false, target: null, ghost: null, hoverDir: "" });
+  showDropTarget();
+}
+
+window.addEventListener("click", (e) => {
+  if (drag.suppressClick) { drag.suppressClick = false; e.stopPropagation(); e.preventDefault(); }
+}, true);
+
+// 우클릭 메뉴: 트랙패드로 끌기 불편할 때를 위한 "이동…"
+const ICON_MOVE = '<svg viewBox="0 0 24 24"><path d="M2 9V5a2 2 0 0 1 2-2h3.9a2 2 0 0 1 1.69.9l.81 1.2a2 2 0 0 0 1.67.9H20a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2v-1"/><path d="M2 13h10"/><path d="m9 16 3-3-3-3"/></svg>';
+el.tree.addEventListener("contextmenu", (e) => {
+  const r = (e.target as HTMLElement).closest<HTMLElement>(".row");
+  e.preventDefault(); // 웹뷰 기본 메뉴(새로고침 등)는 띄우지 않는다
+  if (!r?.dataset.path || r.dataset.pinned) return;
+  const path = r.dataset.path;
+  const isDir = r.dataset.dir === "1";
+  popover({ x: e.clientX, y: e.clientY }, "context-menu", (box, close) => {
+    box.append(menuItem(ICON_MOVE, "이동…", () => { close(); void pickMoveTarget(path, isDir); }));
+  });
+});
+
+/** 옮길 폴더를 고르는 창 (놓을 수 없는 폴더는 빼고 보인다). */
+function pickMoveTarget(from: string, isDir: boolean): Promise<void> {
+  const dirs: string[] = [""];
+  const walk = (nodes: FileNode[]) => {
+    for (const n of nodes) if (n.kind === "directory") { dirs.push(n.path); if (n.children) walk(n.children); }
+  };
+  walk(state.tree);
+  const options = dirs.filter((d) => canMoveTo(from, d));
+  let chosen: string | null = null;
+  return new Promise((resolve) => {
+    dialog((box, close) => {
+      box.classList.add("move-dialog");
+      box.innerHTML = `<h3>이동</h3><div class="muted" style="padding:0"></div>
+        <input id="m-filter" type="search" placeholder="폴더 찾기" spellcheck="false">
+        <div id="m-list" class="move-list" role="listbox"></div>
+        <div class="buttons"><button id="m-cancel">취소</button><button id="m-ok" class="primary" disabled>이동</button></div>`;
+      box.querySelector(".muted")!.textContent = `${baseName(from)}${isDir ? "/" : ""}을(를) 옮길 폴더를 고르세요.`;
+      const filter = box.querySelector<HTMLInputElement>("#m-filter")!;
+      const list = box.querySelector<HTMLElement>("#m-list")!;
+      const ok = box.querySelector<HTMLButtonElement>("#m-ok")!;
+      let sel: string | null = null;
+      const shown = () => {
+        const q = filter.value.trim().toLowerCase();
+        return options.filter((d) => !q || d.toLowerCase().includes(q));
+      };
+      const draw = () => {
+        const items = shown();
+        if (sel !== null && !items.includes(sel)) sel = null;
+        if (sel === null && filter.value.trim() && items.length) sel = items[0];
+        list.textContent = "";
+        for (const d of items) {
+          const item = document.createElement("div");
+          item.className = "move-item" + (d === sel ? " sel" : "");
+          item.setAttribute("role", "option");
+          item.textContent = d ? `${d}/` : `${state.vault?.name ?? "볼트"} (맨 위)`;
+          item.addEventListener("click", () => { sel = d; draw(); });
+          item.addEventListener("dblclick", () => { sel = d; submit(); });
+          list.append(item);
+        }
+        if (!items.length) list.innerHTML = '<div class="muted">옮길 수 있는 폴더가 없습니다</div>';
+        ok.disabled = sel === null;
+        list.querySelector(".sel")?.scrollIntoView({ block: "nearest" });
+      };
+      const submit = () => { if (sel === null) return; chosen = sel; close(); };
+      filter.addEventListener("input", draw);
+      filter.addEventListener("keydown", (e) => {
+        if (e.key === "Enter") submit();
+        else if (e.key === "Escape") close();
+        else if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+          e.preventDefault();
+          const items = shown();
+          if (!items.length) return;
+          const idx = sel === null ? -1 : items.indexOf(sel);
+          sel = items[Math.max(0, Math.min(items.length - 1, idx + (e.key === "ArrowDown" ? 1 : -1)))];
+          draw();
+        }
+      });
+      ok.addEventListener("click", submit);
+      box.querySelector("#m-cancel")!.addEventListener("click", close);
+      draw();
+      filter.focus();
+    }, () => { if (chosen !== null) void moveEntry(from, chosen).finally(resolve); else resolve(); });
+  });
+}
+
+/** 고칠 링크가 있을 때 묻는다: "update"(옮기고 링크 고치기) | "keep"(링크는 그대로) | null(취소) */
+function confirmMoveLinks(from: string, toDir: string, p: MovePreview): Promise<"update" | "keep" | null> {
+  return new Promise((resolve) => {
+    let result: "update" | "keep" | null = null;
+    dialog((box, close) => {
+      box.innerHTML = `<h3>링크 고치기</h3><div class="muted" style="padding:0"></div><div class="muted" style="padding:0"></div>
+        <div class="buttons"><button id="mv-cancel">취소</button><button id="mv-keep">링크는 그대로 두고 옮기기</button><button id="mv-ok" class="primary">옮기기</button></div>`;
+      const [what, how] = box.querySelectorAll(".muted");
+      what.textContent = `${baseName(from)} → ${dirLabel(toDir)}`;
+      how.textContent = `${p.changed_files.length}개 문서의 ${p.total_links}개 링크를 새 위치로 고칩니다.`;
+      const pick = (r: typeof result) => { result = r; close(); };
+      box.querySelector("#mv-ok")!.addEventListener("click", () => pick("update"));
+      box.querySelector("#mv-keep")!.addEventListener("click", () => pick("keep"));
+      box.querySelector("#mv-cancel")!.addEventListener("click", () => pick(null));
+      box.addEventListener("keydown", (e) => { if (e.key === "Escape") pick(null); });
+      box.querySelector<HTMLButtonElement>("#mv-ok")!.focus();
+    }, () => resolve(result));
+  });
+}
+
+/** 편집 중이면 먼저 정리한다. 저장하지 않은 변경은 저장해야 옮긴다 (링크 고치기가 그 문서를 바꿀 수도 있다). */
+async function finishEditingForMove(): Promise<boolean> {
+  if (!state.editing) return true;
+  if (state.dirty) {
+    const ok = await ask("편집 중인 문서에 저장하지 않은 변경이 있습니다. 저장한 뒤 옮길까요?", { title: "이동", okLabel: "저장하고 옮기기", cancelLabel: "취소", kind: "warning" });
+    return ok && (await saveEdit());
+  }
+  return confirmDiscard(); // 바뀐 것이 없으면 편집을 닫는다 (방금 만든 빈 문서는 지운다)
+}
+
+let moving = false;
+/** `from`(파일·폴더)을 `toDir`("" = 볼트 맨 위)로 옮긴다. */
+async function moveEntry(from: string, toDir: string) {
+  if (moving || !state.vault || !canMoveTo(from, toDir)) return;
+  if (auto.running || state.gitBusy) { toast("동기화가 끝난 뒤에 옮기세요.", true); return; }
+  moving = true;
+  try {
+    if (!(await finishEditingForMove())) return;
+    if (!findNode(state.tree, from)) return; // 방금 지운 새 문서 등
+    const preview = await invoke<MovePreview>("move_preview", { from, toDir });
+    let updateLinks = true;
+    if (preview.total_links > 0) {
+      const choice = await confirmMoveLinks(from, toDir, preview);
+      if (!choice) return;
+      updateLinks = choice === "update";
+    }
+    state.selfWriteAt = Date.now(); // 감시가 알리는 이동·링크 수정은 내가 한 것
+    const out = await invoke<MoveOutcome>("move_entry", { from, toDir, updateLinks });
+    state.selfWriteAt = Date.now();
+    state.tree = out.tree;
+    applyMovedPaths(from, out.to);
+    await loadTitles();
+    const homeNow = await invoke<string | null>("home_path").catch(() => null);
+    state.vault.home = homeNow; el.btnHome.disabled = !homeNow;
+    // 열린 문서: 옮겨졌으면 새 경로로, 링크가 고쳐졌을 수 있으니 다시 불러온다
+    if (state.current && findNode(state.tree, state.current.path)) await show(state.current.path, state.current.hash, true);
+    else renderTree();
+    await refreshGit();
+    schedulePush(); // 커밋은 기존 동기화 흐름(자동 동기화 포함)이 한다
+    const fixed = updateLinks ? out.total_links : 0;
+    toast(`${baseName(from)}${out.is_dir ? "/" : ""} → ${toDir ? `${toDir}/ 로` : "볼트 맨 위로"} 옮김${fixed ? ` · 링크 ${fixed}개 고침` : ""}`);
+  } catch (e) {
+    toast(errMsg(e), true);
+  } finally {
+    moving = false;
+  }
+}
+
+/** 옮긴 뒤 앱이 들고 있는 경로(열린 문서, 뒤로/앞으로, 펼친 폴더, 방금 만든 문서)를 새 위치로 바꾼다. */
+function applyMovedPaths(from: string, to: string) {
+  const remap = (p: string) => (p === from ? to : p.startsWith(`${from}/`) ? to + p.slice(from.length) : p);
+  const fix = <T extends { path: string }>(x: T): T => ({ ...x, path: remap(x.path) });
+  if (state.current) state.current = fix(state.current);
+  state.back = state.back.map(fix);
+  state.forward = state.forward.map(fix);
+  if (state.newDoc) state.newDoc = fix(state.newDoc);
+  state.expanded = new Set([...state.expanded].map(remap));
+  if (backlinksFor) backlinksFor = remap(backlinksFor);
+  updateToolbar();
 }
 
 // ---------------------------------------------------------------- 문서 이동
@@ -476,9 +791,10 @@ async function startEdit() {
   el.editor.focus();
 }
 
-async function saveEdit() {
-  if (!state.current) return;
-  if (state.externalChange && !(await ask("다른 곳의 변경을 덮어씁니다. 저장할까요?", { title: "저장", okLabel: "덮어쓰기", cancelLabel: "취소", kind: "warning" }))) return;
+/** 저장한다. 저장했으면 true. */
+async function saveEdit(): Promise<boolean> {
+  if (!state.current) return false;
+  if (state.externalChange && !(await ask("다른 곳의 변경을 덮어씁니다. 저장할까요?", { title: "저장", okLabel: "덮어쓰기", cancelLabel: "취소", kind: "warning" }))) return false;
   try {
     state.selfWriteAt = Date.now();
     await invoke("write_text", { path: state.current.path, content: el.editor.value });
@@ -488,7 +804,8 @@ async function saveEdit() {
     refreshGit();
     toast("저장했습니다");
     schedulePush();
-  } catch (e) { toast(errMsg(e), true); }
+    return true;
+  } catch (e) { toast(errMsg(e), true); return false; }
 }
 
 /** 방금 만든 문서를 내용 변경 없이 떠나면 파일을 지운다. 지웠으면 true. */
