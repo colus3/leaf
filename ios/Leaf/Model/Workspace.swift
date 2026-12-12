@@ -25,6 +25,8 @@ final class Workspace {
     var isSearchPresented = false
     /// 없는 위키링크를 눌렀을 때 새 문서를 만들지 묻는 요청
     var newDocumentRequest: NewDocumentRequest?
+    /// 새 문서·새 폴더 이름을 묻는 시트 (사이드바 버튼, ⌘N, 행 메뉴)
+    var newEntryRequest: NewEntryRequest?
     var errorMessage: String?
     /// 짧은 알림 (문서 이동 완료 등). 몇 초 뒤 사라진다.
     var notice: WorkspaceNotice?
@@ -464,39 +466,82 @@ final class Workspace {
     }
 
     /// 없는 위키링크의 새 문서를 링크한 문서와 같은 폴더에 만들고 편집기로 연다.
+    /// `[[a/b]]`의 마지막 `/` 앞은 폴더(없으면 폴더 규칙으로 만든다), 뒤는 문서 이름이다.
+    /// 이름 규칙은 사이드바 새 문서와 같다 (NewEntry, core/README.md "새 문서").
     func createDocument(_ request: NewDocumentRequest) {
-        // desktop과 같은 규칙: 파일명에 쓸 수 없는 문자(\ : * ? " < > |)가 있으면 만들지 않는다.
-        // 이름의 "/"는 폴더 구분으로 취급하고, ".."나 볼트 밖 경로는 거부한다 (core Vault::abs_path와 동일).
-        var name = request.name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let root = rootURL else { return }
+        var name = request.name
         if let hash = name.firstIndex(of: "#") { name = String(name[..<hash]) }
-        let components = name.split(separator: "/").map(String.init).filter { $0 != "." && !$0.isEmpty }
-        guard !components.isEmpty, !components.contains(".."),
-              !name.contains(where: { "\\:*?\"<>|".contains($0) }) else {
-            errorMessage = "문서 이름에 사용할 수 없는 문자가 있습니다."
-            return
-        }
-        var url = request.folder
-        for (index, component) in components.enumerated() {
-            let isLast = index == components.count - 1
-            let part = isLast && !component.lowercased().hasSuffix(".md") ? component + ".md" : component
-            url = url.appending(path: part)
-        }
-        guard let root = rootURL, url.standardizedFileURL.path.hasPrefix(root.path + "/") else {
-            errorMessage = "문서 이름에 사용할 수 없는 문자가 있습니다."
+        let components = name.split(separator: "/").map { $0.trimmingCharacters(in: .whitespaces) }
+            .filter { $0 != "." && !$0.isEmpty }
+        guard let last = components.last, !components.contains("..") else {
+            errorMessage = NewEntry.Problem.empty.errorDescription
             return
         }
         do {
-            if !FileManager.default.fileExists(atPath: url.path) {
-                let content = "# \(components.last!)\n\n".replacingOccurrences(of: ".md\n", with: "\n")
-                try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-                try Data(content.utf8).write(to: url, options: .atomic)
-                untouchedNewDocument = (url, content)
+            var folder = request.folder.standardizedFileURL
+            guard NewEntry.isValidTarget(folder, root: root) else { throw GitError("여기에는 만들 수 없습니다.") }
+            for part in components.dropLast() {
+                // 있는 폴더는 NFC+소문자로 찾아 쓰고, 없으면 만든다.
+                let key = NewEntry.compareKey(part)
+                if let match = NewEntry.existingNames(in: folder).first(where: { NewEntry.compareKey($0) == key }) {
+                    folder = folder.appending(path: match, directoryHint: .isDirectory)
+                    guard NewEntry.isValidTarget(folder, root: root) else { throw NewEntry.Problem.exists(match) }
+                } else {
+                    folder = try NewEntry.create(part, kind: .folder, in: folder).url
+                }
             }
-            rescan()
-            navigate(to: url)
-            isEditing = true
+            do {
+                let created = try NewEntry.create(last, kind: .document, in: folder)
+                untouchedNewDocument = (created.url, created.content)
+                rescan()
+                navigate(to: created.url)
+                isEditing = true
+            } catch NewEntry.Problem.exists(let existing) {
+                // 그사이 같은 이름의 문서가 생겼으면 그 문서를 연다.
+                let url = folder.appending(path: existing)
+                guard DocumentKind.isEditable(DocumentKind(url: url)) else { throw NewEntry.Problem.exists(existing) }
+                rescan()
+                navigate(to: url)
+                isEditing = true
+            }
         } catch {
             errorMessage = "문서를 만들지 못했습니다: \(error.localizedDescription)"
+        }
+    }
+
+    // MARK: - 새 문서·새 폴더
+
+    /// 새 문서를 만들 기본 위치: 열린 문서의 폴더, 없으면 볼트 루트
+    var defaultNewEntryFolder: URL? {
+        guard let root = rootURL else { return nil }
+        return selection?.deletingLastPathComponent().standardizedFileURL ?? root
+    }
+
+    /// 이름 입력 시트를 띄운다. `folder`가 nil이면 기본 위치.
+    func requestNewEntry(_ kind: NewEntry.Kind, in folder: URL? = nil) {
+        guard let base = folder ?? defaultNewEntryFolder else { return }
+        newEntryRequest = NewEntryRequest(kind: kind, folder: base.standardizedFileURL)
+    }
+
+    /// 볼트 안의 `folder`에 새 문서(폴더)를 만든다. 이름이 규칙에 어긋나면 `NewEntry.Problem`을 던진다.
+    /// 문서는 만든 뒤 바로 편집기로 연다. 아무것도 쓰지 않고 떠나면 지운다(untouchedNewDocument).
+    /// 커밋하지 않는다: 편집 저장(write)이 자동 push 흐름을 탄다.
+    func createEntry(_ name: String, kind: NewEntry.Kind, in folder: URL) throws {
+        guard let root = rootURL else { return }
+        guard NewEntry.isValidTarget(folder, root: root) else {
+            throw GitError("여기에는 만들 수 없습니다 (볼트 밖, .git 안, 없는 폴더).")
+        }
+        let created = try NewEntry.create(name, kind: kind, in: folder.standardizedFileURL)
+        switch kind {
+        case .folder:
+            notice = WorkspaceNotice(message: "‘\(created.url.lastPathComponent)’ 폴더를 만들었습니다.")
+            rescan()
+        case .document:
+            untouchedNewDocument = (created.url, created.content)
+            rescan()
+            navigate(to: created.url)
+            isEditing = true
         }
     }
 
@@ -677,6 +722,13 @@ struct NewDocumentRequest: Identifiable {
     let name: String
     let folder: URL
     var id: String { folder.path + "/" + name }
+}
+
+/// 사이드바 버튼·메뉴의 새 문서·새 폴더 요청
+struct NewEntryRequest: Identifiable {
+    let id = UUID()
+    let kind: NewEntry.Kind
+    let folder: URL
 }
 
 /// 렌더러가 쓰는 leaf:// URL 규칙

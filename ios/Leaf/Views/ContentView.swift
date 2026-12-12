@@ -40,6 +40,11 @@ struct ContentView: View {
             .navigationSplitViewColumnWidth(min: 200, ideal: 260)
             .toolbar {
                 ToolbarItemGroup {
+                    // 볼트가 없으면 숨긴다. ⌘N은 앱 메뉴(LeafApp)에 있다.
+                    if workspace.rootURL != nil {
+                        Button("새 문서", systemImage: "square.and.pencil") { workspace.requestNewEntry(.document) }
+                            .accessibilityIdentifier("new-document")
+                    }
                     Button("설정", systemImage: connections.anyNeedsReconnect ? "gearshape.fill" : "gearshape") { isSettingsShown = true }
                         .accessibilityIdentifier("settings")
                     Button("저장소 복제", systemImage: "square.and.arrow.down") { isCloneShown = true }
@@ -161,6 +166,9 @@ struct ContentView: View {
             Button("취소", role: .cancel) {}
         } message: { plan in
             Text("\(plan.documentCount)개 문서의 \(plan.linkCount)개 링크를 새 위치로 고칩니다.")
+        }
+        .sheet(item: $workspace.newEntryRequest) { request in
+            NewEntrySheet(request: request).tint(LeafColor.accent)
         }
         .sheet(isPresented: $isCloneShown) { CloneView().tint(LeafColor.accent) }
         .sheet(isPresented: $workspace.isVaultListPresented) { VaultListView().tint(LeafColor.accent) }

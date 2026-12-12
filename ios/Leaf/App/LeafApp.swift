@@ -12,6 +12,9 @@ struct LeafApp: App {
         }
         .commands {
             CommandGroup(replacing: .newItem) {
+                Button("새 문서") { workspace.requestNewEntry(.document) }
+                    .keyboardShortcut("n")
+                    .disabled(workspace.rootURL == nil)
                 Button("폴더 열기…") { workspace.isImporterPresented = true }
                     .keyboardShortcut("o")
             }

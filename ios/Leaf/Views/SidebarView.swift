@@ -106,6 +106,8 @@ struct SidebarView: View {
         .textCase(nil)
         .listRowInsets(EdgeInsets(top: 0, leading: LeafSpace.xs, bottom: LeafSpace.sm, trailing: 0))
         .accessibilityIdentifier("vault-switcher")
+        // 볼트 이름(루트)에도 폴더 행과 같은 메뉴를 둔다.
+        .contextMenu { if let root = workspace.rootURL { newEntryButtons(in: root) } }
         .accessibilityHint("볼트 목록을 엽니다")
         // 볼트 이름에 놓으면 볼트 루트로 옮긴다.
         .background(dropTarget != nil && dropTarget == workspace.rootURL ? LeafColor.accentSoft : Color.clear,
@@ -190,10 +192,25 @@ struct SidebarView: View {
         .draggable(node.url)
         .modifier(MoveDropTarget(folder: node.isDirectory ? node.url : nil, dropTarget: $dropTarget))
         .contextMenu {
+            if node.isDirectory {
+                newEntryButtons(in: node.url)
+            } else {
+                Button("같은 폴더에 새 문서", systemImage: "square.and.pencil") {
+                    workspace.requestNewEntry(.document, in: node.url.deletingLastPathComponent())
+                }
+            }
+            Divider()
             Button("이동…", systemImage: "folder") {
                 workspace.moveSourceRequest = MoveSource(url: node.url, isDirectory: node.isDirectory)
             }
         }
+    }
+
+    /// 폴더 행·볼트 이름의 "새 문서", "새 폴더" 메뉴
+    @ViewBuilder
+    private func newEntryButtons(in folder: URL) -> some View {
+        Button("새 문서", systemImage: "square.and.pencil") { workspace.requestNewEntry(.document, in: folder) }
+        Button("새 폴더", systemImage: "folder.badge.plus") { workspace.requestNewEntry(.folder, in: folder) }
     }
 
     private func displayName(_ node: FileNode, _ context: RowContext) -> String {

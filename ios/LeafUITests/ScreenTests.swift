@@ -64,6 +64,40 @@ final class ScreenTests: XCTestCase {
         shot("\(prefix)-connect-web-auth")
     }
 
+    /// 사이드바의 새 문서 버튼 → 이름 입력 → 만들기 → 편집기가 새 문서의 초기 내용으로 열린다.
+    func testNewDocumentButtonOpensEditor() throws {
+        let name = "UI 새 문서 \(Int(Date().timeIntervalSince1970))"
+        let vault = ProcessInfo.processInfo.environment["LEAF_TEST_VAULT"] ?? ""
+        try launch(["-LeafOpenDoc", "wiki/Syntax.md"])
+        // 만든 문서는 아무것도 안 쓰고 떠나면 앱이 지우지만, 테스트가 중간에 끝나도 남지 않게 지운다.
+        addTeardownBlock { try? FileManager.default.removeItem(atPath: vault + "/wiki/\(name).md") }
+        let button = app.buttons["new-document"]
+        // iPhone은 문서 화면이 먼저 보이므로 사이드바로 돌아간다.
+        if !button.waitForExistence(timeout: 5) {
+            app.navigationBars.buttons.element(boundBy: 0).tap()
+        }
+        XCTAssertTrue(button.waitForExistence(timeout: 5))
+        button.tap()
+        let field = app.textFields["new-entry-name"]
+        XCTAssertTrue(field.waitForExistence(timeout: 5))
+        XCTAssertTrue((field.value as? String ?? "").hasPrefix("새 문서"))
+        // 열린 문서(wiki/Syntax.md)의 폴더가 기본 위치다.
+        XCTAssertTrue(app.buttons["new-entry-location"].label.contains("wiki"))
+        shot("\(isPad ? "pad" : "phone")-new-document-sheet")
+        // 잘못된 이름이면 이유를 보여 주고 만들기를 막는다.
+        field.typeText("a:b")
+        XCTAssertTrue(app.staticTexts["new-entry-problem"].waitForExistence(timeout: 3))
+        XCTAssertFalse(app.buttons["new-entry-create"].isEnabled)
+        field.typeText(String(repeating: XCUIKeyboardKey.delete.rawValue, count: 20) + name)
+        XCTAssertTrue(app.buttons["new-entry-create"].isEnabled)
+        app.buttons["new-entry-create"].tap()
+        let editor = app.textViews.firstMatch
+        XCTAssertTrue(editor.waitForExistence(timeout: 10))
+        XCTAssertEqual((editor.value as? String)?.trimmingCharacters(in: .whitespacesAndNewlines), "# \(name)")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: vault + "/wiki/\(name).md"))
+        shot("\(isPad ? "pad" : "phone")-new-document-editor")
+    }
+
     /// 없는 위키링크를 누르면 새 문서 확인창이 뜬다.
     func testMissingLinkAsksToCreate() throws {
         try launch(["-LeafOpenDoc", "wiki/Syntax.md"])

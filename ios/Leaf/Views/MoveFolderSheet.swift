@@ -1,11 +1,29 @@
 import SwiftUI
 
-/// "이동…"을 눌렀을 때 대상 폴더를 고르는 시트. 볼트 루트와 모든 폴더를 들여쓰기로 보여 준다.
-/// 지금 들어 있는 폴더와 (폴더를 옮길 때) 자기 자신·하위 폴더는 고를 수 없다.
+/// 폴더를 고르는 시트. 볼트 루트와 모든 폴더를 들여쓰기로 보여 준다.
+///  - "이동…": 지금 들어 있는 폴더와 (폴더를 옮길 때) 자기 자신·하위 폴더는 고를 수 없다.
+///  - 새 문서 위치 고르기: `init(title:current:onPick:)`. 지금 위치에 체크 표시를 한다.
 struct MoveFolderSheet: View {
     @Environment(Workspace.self) private var workspace
     @Environment(\.dismiss) private var dismiss
-    let source: MoveSource
+    private let title: String
+    private let source: MoveSource?
+    private let current: URL?
+    private let onPick: ((URL) -> Void)?
+
+    init(source: MoveSource) {
+        self.title = "‘\(source.url.lastPathComponent)’ 이동"
+        self.source = source
+        self.current = nil
+        self.onPick = nil
+    }
+
+    init(title: String, current: URL?, onPick: @escaping (URL) -> Void) {
+        self.title = title
+        self.source = nil
+        self.current = current
+        self.onPick = onPick
+    }
 
     private struct Folder: Identifiable {
         let url: URL
@@ -24,7 +42,7 @@ struct MoveFolderSheet: View {
                     }
                 }
             }
-            .navigationTitle("‘\(source.url.lastPathComponent)’ 이동")
+            .navigationTitle(title)
             #if os(iOS)
             .navigationBarTitleDisplayMode(.inline)
             #endif
@@ -42,6 +60,7 @@ struct MoveFolderSheet: View {
     }
 
     private func isDisabled(_ folder: URL) -> Bool {
+        guard let source else { return false }
         let path = folder.standardizedFileURL.path
         let src = source.url.standardizedFileURL.path
         if path == source.url.deletingLastPathComponent().standardizedFileURL.path { return true }
@@ -53,10 +72,20 @@ struct MoveFolderSheet: View {
         let disabled = isDisabled(folder.url)
         return Button {
             dismiss()
-            workspace.requestMove(source.url, to: folder.url)
+            if let onPick {
+                onPick(folder.url)
+            } else if let source {
+                workspace.requestMove(source.url, to: folder.url)
+            }
         } label: {
             Label {
-                Text(isRoot ? "\(folder.name) (볼트 루트)" : folder.name).lineLimit(1)
+                HStack {
+                    Text(isRoot ? "\(folder.name) (볼트 루트)" : folder.name).lineLimit(1)
+                    if let current, current.standardizedFileURL.path == folder.url.standardizedFileURL.path {
+                        Spacer()
+                        Image(systemName: "checkmark").foregroundStyle(LeafColor.accent)
+                    }
+                }
             } icon: {
                 Image(systemName: isRoot ? "tray.full" : "folder")
                     .foregroundStyle(disabled ? LeafColor.muted : LeafColor.accent)
