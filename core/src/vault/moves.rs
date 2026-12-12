@@ -169,14 +169,14 @@ fn parent_of(p: &str) -> &str {
 }
 
 /// 사용자가 준 상대경로를 세그먼트로. `..`, 절대 드라이브, `.git` 은 거절. `\` 도 구분자로 본다.
-fn clean_segments(rel: &str) -> Result<Vec<String>> {
+pub(super) fn clean_segments(rel: &str) -> Result<Vec<String>> {
     let mut out = Vec::new();
     for seg in rel.split(['/', '\\']) {
         match seg {
             "" | "." => {}
             ".." => return Err(invalid(format!("볼트 밖 경로: {rel}"))),
             s if s.len() == 2 && s.ends_with(':') && out.is_empty() => return Err(invalid(format!("볼트 밖 경로: {rel}"))),
-            s if norm_key(s) == ".git" => return Err(invalid(format!(".git 은 옮길 수 없음: {rel}"))),
+            s if norm_key(s) == ".git" => return Err(invalid(format!(".git 경로는 쓸 수 없음: {rel}"))),
             s => out.push(s.to_string()),
         }
     }
@@ -184,7 +184,7 @@ fn clean_segments(rel: &str) -> Result<Vec<String>> {
 }
 
 /// 세그먼트마다 디스크의 실제 이름을 찾는다 (정확히 같은 이름 우선, 없으면 NFC+소문자 비교). 없으면 None.
-fn actual_rel(root: &Path, segs: &[String]) -> Option<String> {
+pub(super) fn actual_rel(root: &Path, segs: &[String]) -> Option<String> {
     let mut cur = root.to_path_buf();
     let mut names: Vec<String> = Vec::new();
     for seg in segs {

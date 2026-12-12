@@ -96,6 +96,61 @@ markdown 링크 `[x](href)`, `![](href)` — href 토큰만 바꾸고 `"title"` 
 - 퍼센트 인코딩: 원래 경로에 `%XX` 가 있었으면(디코딩 결과가 다르면) 영숫자와 `-._~/` 외의 모든 바이트를 `%XX`(대문자 16진수)로. 아니면 공백·`%`·`(`·`)` 만 인코딩하고 나머지(한글 등)는 그대로.
 - 고친 결과가 원문과 같으면 세지 않는다. 한 문서의 링크 수 = 실제로 바뀐 링크 수.
 
+## 새 문서 `vault::create_document` / `create_folder` / `suggest_document_name` (core · iOS 공통) — 2026-12-12
+
+사이드바·메뉴의 "새 문서", "새 폴더", 없는 위키링크 누르기에서 쓴다. 구현 `src/vault/create.rs`, 테스트 `tests/create.rs`, CLI `leaf new`, `leaf mkdir`.
+
+```rust
+create_document(vault_root, dir_rel, name) -> Result<String>     // 새 문서의 볼트 상대경로
+create_folder(vault_root, parent_rel, name) -> Result<String>    // 새 폴더의 볼트 상대경로 (빈 폴더)
+suggest_document_name(vault_root, dir_rel) -> String             // "새 문서", "새 문서 2", … (확장자 없이)
+suggest_folder_name(vault_root, parent_rel) -> String            // "새 폴더", "새 폴더 2", …
+document_file_name(name) -> Result<String>                       // 이름 → 실제 파일 이름 (검사만, 입력 중 미리 검사용)
+folder_name(name) -> Result<String>
+```
+
+### 이름 → 파일 이름
+
+1. 앞뒤 공백(유니코드 공백)을 자르고 **NFC** 로 바꾼다. 디스크에도 NFC 이름으로 저장한다.
+2. 아래 거절 규칙을 검사한다.
+3. 문서는 **항상 markdown** 이다. 이름이 `.md`·`.markdown` 으로 끝나면(대소문자 무시) 그대로, 아니면 `.md` 를 붙인다.
+   다른 확장자는 허용하지 않는다: `메모` → `메모.md`, `a.txt` → `a.txt.md`, `page.html` → `page.html.md`, `v1.2` → `v1.2.md`.
+   (앱의 편집기가 markdown 용이고, HTML 은 스크립트까지 실행하므로 앱에서 빈 HTML 을 만들 이유가 없다. 2026-12-12 사용자 결정)
+   폴더 이름에는 아무것도 붙이지 않는다.
+4. 최종 이름(확장자 포함)이 UTF-8 **255바이트**를 넘으면 거절.
+
+초기 내용: `# <파일 이름에서 .md/.markdown 뺀 것>\n\n` (`a.txt.md` → `# a.txt`). frontmatter 는 넣지 않는다. 만들기만 하고 git 커밋은 하지 않는다. 호출자가 `refresh()`.
+
+### 거절 (아무것도 만들지 않음)
+
+| 경우 | kind |
+|---|---|
+| 빈 이름 (공백만 포함) | `invalid_path` |
+| `/`, `\` 포함 (이름은 한 세그먼트. 하위 폴더는 `dir_rel` 로) | `invalid_path` |
+| NUL 등 제어 문자: 유니코드 Cc 범주 (Rust `char::is_control`, Swift `scalar.properties.generalCategory == .control`) | `invalid_path` |
+| `.`, `..`, `.` 으로 시작하는 이름 (숨김 파일, `.md` 같은 이름 포함) | `invalid_path` |
+| `: * ? " < > \|` 포함 | `invalid_path` |
+| 점이나 공백으로 끝남 (확장자 붙이기 **전** 이름 기준, `a.` · `a.md.`) | `invalid_path` |
+| Windows 예약 이름: 첫 `.` 앞부분의 끝 공백을 뺀 것이 대소문자 무시로 `CON PRN AUX NUL CONIN$ CONOUT$ COM0~9 LPT0~9 COM¹²³ LPT¹²³` (`con.md`, `NUL.tar.gz`, `CON .md` 도 거절. `console`, `COM10` 은 됨) | `invalid_path` |
+| 최종 이름 255바이트 초과 | `invalid_path` |
+| 대상 폴더에 같은 이름이 있음 (파일·폴더 모두, **NFC+소문자** 비교). `files` = [새 경로]. 이동과 같은 kind | `already_exists` |
+| 대상 폴더: `..`, 드라이브 문자, 어느 세그먼트든 `.git`(대소문자 무시), 없음, 파일, 심볼릭 링크로 볼트 밖 | `invalid_path` |
+
+- 대상 폴더 경로는 이동과 같은 규칙으로 읽는다: `/`·`\` 구분, 빈 세그먼트·`.` 무시, `""` = 볼트 루트, 세그먼트마다 디스크의 실제 이름을 찾는다
+  (정확히 같은 이름 우선, 없으면 NFC+소문자 비교). 돌려주는 경로는 실제 폴더 이름 + NFC 파일 이름. 없는 상위 폴더는 만들지 않는다.
+- 중복은 `index.md` 와 `index.markdown` 처럼 확장자가 다르면 다른 이름이다. 경쟁 상태에 대비해 파일은 `create_new`(Swift: `withoutOverwriting`), 폴더는 `create_dir` 로 만들고 이미 있으면 `already_exists`.
+
+### 제안 이름
+
+`base`, `base 2`, `base 3`, … 순으로(1 은 숫자 없이, 그다음 2 부터) 대상 폴더에 **NFC+소문자**로 같은 이름이 없는 첫 후보.
+문서는 `<후보>.md` 를, 폴더는 `<후보>` 를 비교한다(같은 이름의 폴더와 문서는 서로 막지 않는다). 사이에 빈 번호가 있으면 그 번호를 쓴다(`새 문서`, `새 문서 2`, `새 문서 4` → `새 문서 3`).
+`base` 는 "새 문서" / "새 폴더". 대상 폴더가 없거나 잘못된 경로면 `base` 를 그대로 돌려준다(오류 없음).
+
+### 앱에서 쓰는 법
+
+- 사이드바 "새 문서": `suggest_document_name(폴더)` 를 입력 칸 기본값으로 → `create_document(폴더, 입력)` → `refresh()` → 새 경로를 열고 편집 모드.
+- 없는 위키링크 `[[a/b]]`: 마지막 `/` 앞은 링크한 문서 폴더 기준 `dir_rel`, 뒤는 `name`. 폴더가 없으면 `invalid_path` 이므로 필요하면 앱이 먼저 `create_folder` 로 만든다.
+
 ## core와 iOS의 남은 차이 (의도된 것)
 
 - 검색: core는 줄 단위 결과 + 파일명 매칭, iOS는 파일당 하나 + 매칭 횟수 + 발음 부호 무시. UI 용도가 달라 통일하지 않는다.

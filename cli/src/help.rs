@@ -10,8 +10,12 @@ pub const USAGE: &str = "leaf — markdown 볼트를 터미널에서 읽고 git 
   read <문서>              문서 읽기 (이름 또는 경로, 위키링크 규칙)
   search <질의>            전체 검색
   links <문서>             나가는 링크와 백링크
-  mv <경로> <대상폴더>     파일·폴더 이동 (깨지는 링크를 고친다)
   mcp                      볼트를 MCP 서버로 제공 (stdio, 읽기 전용)
+
+만들기·옮기기 (커밋은 하지 않는다)
+  new <경로 또는 이름>     새 문서 (.md 를 붙인다. --dir 폴더, --edit 로 $EDITOR 열기)
+  mkdir <경로>             새 폴더
+  mv <경로> <대상폴더>     파일·폴더 이동 (깨지는 링크를 고친다)
 
 git
   status                   브랜치, 원격, ahead/behind, 변경 파일
@@ -51,6 +55,20 @@ pub const SEARCH: &str = "사용법: leaf search <질의>
 
 pub const LINKS: &str = "사용법: leaf links <문서>
 문서에서 나가는 위키링크(대상 경로, 없으면 \"(없음)\")와 이 문서를 가리키는 백링크.";
+
+pub const NEW: &str = "사용법: leaf new [--dir <폴더>] [--edit] <경로 또는 이름>
+새 markdown 문서를 만들고 볼트 상대경로를 출력한다. 내용은 `# <이름>` 한 줄.
+이름이 .md·.markdown 으로 끝나지 않으면 .md 를 붙인다 (`메모` → `메모.md`, `a.txt` → `a.txt.md`).
+  leaf new 메모                  현재 폴더(볼트 안이면) 또는 볼트 루트
+  leaf new notes/회의            notes 폴더에 (폴더는 이미 있어야 한다)
+  leaf new --dir notes 회의
+  --dir, -d <폴더>   만들 폴더 (볼트 루트는 `.` 또는 `/`)
+  --edit, -e         만든 뒤 $VISUAL 또는 $EDITOR 로 연다 (터미널일 때만)
+같은 이름(대소문자·유니코드 정규화 무시)이 있거나, 쓸 수 없는 이름(/ \\ : * ? \" < > |, 제어 문자, . 으로 시작,
+점·공백으로 끝남, CON·NUL 같은 Windows 예약 이름, 255바이트 초과)이면 거절한다. git 커밋은 하지 않는다.";
+
+pub const MKDIR: &str = "사용법: leaf mkdir <경로>
+볼트 안에 빈 폴더 하나를 만든다 (상위 폴더는 이미 있어야 한다). 이름 규칙과 중복 거절은 leaf new 와 같다.";
 
 pub const MV: &str = "사용법: leaf mv [--no-link-update] [--dry-run] <경로> <대상폴더>
 파일이나 폴더를 볼트 안의 다른 폴더로 옮긴다(이름은 그대로). 볼트 루트는 `.` 또는 `/`.
@@ -128,6 +146,8 @@ pub fn for_command(cmd: &str) -> Option<&'static str> {
         "read" => READ,
         "search" => SEARCH,
         "links" => LINKS,
+        "new" => NEW,
+        "mkdir" => MKDIR,
         "mv" => MV,
         "mcp" => MCP,
         "status" | "st" => STATUS,
@@ -147,7 +167,7 @@ pub fn for_command(cmd: &str) -> Option<&'static str> {
     })
 }
 
-pub const COMMANDS: &str = "ls read search links mv status commit sync pull push mcp connect connections disconnect repo config update completions help";
+pub const COMMANDS: &str = "ls read search links new mkdir mv status commit sync pull push mcp connect connections disconnect repo config update completions help";
 
 pub fn completions(shell: &str) -> Result<String, String> {
     match shell {
@@ -181,6 +201,14 @@ _leaf() {
         read|links)
             local IFS=$'\n'
             COMPREPLY=( $(compgen -W "$(leaf "${vault[@]}" __complete docs 2>/dev/null) --raw --no-pager" -- "$cur") )
+            ;;
+        new|mkdir)
+            if [[ "$cmd" == new && ( "$prev" == "--dir" || "$prev" == "-d" ) ]] || [[ "$cmd" == mkdir ]]; then
+                local IFS=$'\n'
+                COMPREPLY=( $(compgen -W "$(leaf "${vault[@]}" __complete dirs 2>/dev/null)" -- "$cur") )
+            else
+                COMPREPLY=( $(compgen -W "--dir --edit" -- "$cur") )
+            fi
             ;;
         mv)
             local IFS=$'\n'
@@ -233,6 +261,18 @@ _leaf() {
         read|links)
             items=("${(@f)$(leaf $vault __complete docs 2>/dev/null)}")
             compadd -- $items --raw --no-pager
+            ;;
+        new)
+            if [[ "${words[CURRENT-1]}" == (--dir|-d) ]]; then
+                items=("${(@f)$(leaf $vault __complete dirs 2>/dev/null)}")
+                compadd -- $items
+            else
+                compadd -- --dir --edit
+            fi
+            ;;
+        mkdir)
+            items=("${(@f)$(leaf $vault __complete dirs 2>/dev/null)}")
+            compadd -- $items
             ;;
         mv)
             items=("${(@f)$(leaf $vault __complete paths 2>/dev/null)}")

@@ -7,7 +7,9 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 
+mod create;
 mod moves;
+pub use create::{create_document, create_folder, document_file_name, folder_name, suggest_document_name, suggest_folder_name};
 pub use moves::{move_entry, preview_move, ChangedFile, MoveResult, MovedPath};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]

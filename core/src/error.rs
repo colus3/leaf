@@ -18,7 +18,7 @@ pub enum ErrorKind {
     Io,
     /// 볼트 밖 경로, 없는 파일 등 잘못된 입력
     InvalidPath,
-    /// 만들거나 옮길 자리에 같은 이름이 이미 있음 (`vault::move_entry`)
+    /// 만들거나 옮길 자리에 같은 이름이 이미 있음 (`vault::move_entry`, `create_document`, `create_folder`)
     AlreadyExists,
     /// git 일반 오류
     Git,

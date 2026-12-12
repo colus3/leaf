@@ -99,7 +99,7 @@ fn run(mut args: Vec<String>) -> Result<Option<String>, Fail> {
 }
 
 fn vault_command(cmd: &str, rest: &[String], root: &str) -> Result<(), Fail> {
-    let known = ["ls", "read", "search", "links", "mv", "mcp", "status", "st", "commit", "sync", "pull", "push", "__complete"];
+    let known = ["ls", "read", "search", "links", "new", "mkdir", "mv", "mcp", "status", "st", "commit", "sync", "pull", "push", "__complete"];
     if !known.contains(&cmd) {
         return Err(format!("알 수 없는 명령: {cmd}. 전체 명령은 leaf help").into());
     }
@@ -140,6 +140,8 @@ fn vault_command(cmd: &str, rest: &[String], root: &str) -> Result<(), Fail> {
                 println!("  {}:{}: {}", b.source, b.line, b.snippet);
             }
         }
+        "new" => new_document(&dir, rest)?,
+        "mkdir" => mkdir(&dir, rest)?,
         "mv" => mv(&dir, rest)?,
         "mcp" => {
             // stdout 은 MCP 프로토콜 전용. 로그는 stderr 로만 쓴다.
@@ -168,7 +170,7 @@ fn vault_command(cmd: &str, rest: &[String], root: &str) -> Result<(), Fail> {
             leaf_core::git::push(&dir, cred.as_ref()).map_err(git_err)?;
             println!("push 완료");
         }
-        "__complete" => complete(&vault, rest.first().map(String::as_str).unwrap_or("")),
+        "__complete" => complete(&vault, rest.first().map(String::as_str).unwrap_or("paths")),
         _ => unreachable!(),
     }
     Ok(())
@@ -195,6 +197,94 @@ fn read(vault: &Vault, path: &str, flags: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+// ---------------------------------------------------------------- new, mkdir
+
+/// 볼트 안 폴더 인자(`.`·`/` = 루트)를 볼트 상대경로로
+fn dir_relative(dir: &Path, p: &str) -> Result<String, String> {
+    if p == "/" {
+        return Ok(String::new());
+    }
+    let r = vault_relative(dir, p)?;
+    Ok(if r == "." { String::new() } else { r })
+}
+
+/// `경로/이름` → (폴더 상대경로, 이름). 이름은 core 가 검사하므로 그대로 넘긴다.
+fn split_target(dir: &Path, target: &str) -> Result<(String, String), String> {
+    match target.rfind(['/', '\\']) {
+        Some(i) => Ok((dir_relative(dir, &target[..i.max(1)])?, target[i + 1..].to_string())),
+        None => {
+            // 이름만: 현재 폴더가 볼트 안이면 그 폴더, 아니면 볼트 루트
+            let rel = vault_relative(dir, target)?;
+            let parent = rel.rsplit_once('/').map(|(d, _)| d.to_string()).unwrap_or_default();
+            Ok((parent, target.to_string()))
+        }
+    }
+}
+
+/// `leaf new [--dir 폴더] [--edit] <경로 또는 이름>`
+fn new_document(dir: &Path, args: &[String]) -> Result<(), String> {
+    let mut folder: Option<String> = None;
+    let mut edit = false;
+    let mut pos = Vec::new();
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "--dir" | "-d" => folder = Some(it.next().ok_or_else(|| format!("--dir 뒤에 폴더가 필요합니다\n{}", help::NEW))?.clone()),
+            "--edit" | "-e" => edit = true,
+            s if s.starts_with("--dir=") => folder = Some(s["--dir=".len()..].to_string()),
+            s if s.starts_with('-') && s.len() > 1 => return Err(format!("알 수 없는 옵션: {s}\n{}", help::NEW)),
+            s => pos.push(s),
+        }
+    }
+    let [target] = pos[..] else { return Err(help::NEW.into()) };
+    let (to_dir, name) = match &folder {
+        Some(f) => (dir_relative(dir, f)?, target.to_string()),
+        None => split_target(dir, target)?,
+    };
+    let rel = leaf_core::vault::create_document(dir, &to_dir, &name).map_err(|e| e.message)?;
+    println!("{rel}");
+    if edit {
+        open_editor(&dir.join(&rel))?;
+    }
+    Ok(())
+}
+
+/// `$EDITOR` 로 연다 (터미널일 때만). `EDITOR="code -w"` 처럼 인자가 있어도 되게 sh 로 실행한다.
+fn open_editor(path: &Path) -> Result<(), String> {
+    let editor = std::env::var("VISUAL").ok().or_else(|| std::env::var("EDITOR").ok()).filter(|e| !e.trim().is_empty());
+    let Some(editor) = editor else {
+        eprintln!("EDITOR 가 없어 열지 않았습니다");
+        return Ok(());
+    };
+    if !(std::io::stdin().is_terminal() && std::io::stdout().is_terminal()) {
+        eprintln!("터미널이 아니어서 편집기를 열지 않았습니다");
+        return Ok(());
+    }
+    let status = std::process::Command::new("sh")
+        .arg("-c")
+        .arg(format!("{editor} \"$1\""))
+        .arg("sh")
+        .arg(path)
+        .status()
+        .map_err(|e| format!("편집기를 실행하지 못했습니다 ({editor}): {e}"))?;
+    if !status.success() {
+        return Err(format!("편집기가 오류로 끝났습니다 ({editor})"));
+    }
+    Ok(())
+}
+
+/// `leaf mkdir <경로>`
+fn mkdir(dir: &Path, args: &[String]) -> Result<(), String> {
+    if let Some(s) = args.iter().find(|a| a.starts_with('-') && a.len() > 1) {
+        return Err(format!("알 수 없는 옵션: {s}\n{}", help::MKDIR));
+    }
+    let [target] = &args[..] else { return Err(help::MKDIR.into()) };
+    let (parent, name) = split_target(dir, target.trim_end_matches(['/', '\\']))?;
+    let rel = leaf_core::vault::create_folder(dir, &parent, &name).map_err(|e| e.message)?;
+    println!("{rel}/");
+    Ok(())
+}
+
 // ---------------------------------------------------------------- mv
 
 /// `leaf mv <경로> <대상폴더> [--no-link-update] [--dry-run]`
@@ -211,14 +301,7 @@ fn mv(dir: &Path, args: &[String]) -> Result<(), String> {
         }
     }
     let [from, to] = pos[..] else { return Err(help::MV.into()) };
-    let rel = |p: &str| -> Result<String, String> {
-        if p == "/" {
-            return Ok(String::new());
-        }
-        let r = vault_relative(dir, p)?;
-        Ok(if r == "." { String::new() } else { r })
-    };
-    let (from, to) = (rel(from)?, rel(to)?);
+    let (from, to) = (dir_relative(dir, from)?, dir_relative(dir, to)?);
     let res = if dry {
         leaf_core::vault::preview_move(dir, &from, &to)
     } else {
@@ -418,19 +501,19 @@ fn sync(dir: &Path, args: &[String]) -> Result<(), String> {
 
 // ---------------------------------------------------------------- 그 밖
 
-/// 셸 자동완성용 (help 에 없음): `docs` = 문서 경로, `paths` = 모든 파일·폴더 경로
+/// 셸 자동완성용 (help 에 없음): `docs` = 문서 경로, `dirs` = 폴더 경로, `paths` = 모든 파일·폴더 경로
 fn complete(vault: &Vault, what: &str) {
-    fn walk(nodes: &[FileNode], docs_only: bool, out: &mut Vec<String>) {
+    fn walk(nodes: &[FileNode], what: &str, out: &mut Vec<String>) {
         for n in nodes {
             match &n.children {
                 Some(c) => {
-                    if !docs_only {
+                    if what != "docs" {
                         out.push(format!("{}/", n.path));
                     }
-                    walk(c, docs_only, out);
+                    walk(c, what, out);
                 }
                 None => {
-                    if !docs_only || n.kind == FileKind::Markdown {
+                    if what == "paths" || (what == "docs" && n.kind == FileKind::Markdown) {
                         out.push(n.path.clone());
                     }
                 }
@@ -438,7 +521,7 @@ fn complete(vault: &Vault, what: &str) {
         }
     }
     let mut out = Vec::new();
-    walk(vault.tree(), what == "docs", &mut out);
+    walk(vault.tree(), what, &mut out);
     for p in out {
         println!("{p}");
     }
