@@ -69,17 +69,45 @@ fn path_state(path: String) -> Res<&'static str> {
     recent::path_state(&path)
 }
 
-/// 새 문서를 만든다. 이미 있으면 오류. 만든 뒤 트리를 새로 스캔해서 돌려준다.
-#[tauri::command]
-fn create_text(state: State<VaultState>, path: String, content: String) -> Res<Vec<FileNode>> {
-    with_vault(&state, |v| {
-        if v.abs_path(&path)?.exists() {
-            return Err(LeafError::new(leaf_core::ErrorKind::InvalidPath, "이미 있는 문서입니다"));
-        }
-        v.write_text(&path, &content)?;
+#[derive(serde::Serialize)]
+struct Created {
+    /// 만든 항목의 볼트 상대 경로
+    path: String,
+    /// 만든 뒤 새로 스캔한 트리
+    tree: Vec<FileNode>,
+}
+
+fn created(state: &VaultState, path: String) -> Res<Created> {
+    with_vault(state, |v| {
         v.refresh()?;
-        Ok(v.tree().to_vec())
+        Ok(Created { path, tree: v.tree().to_vec() })
     })
+}
+
+/// 폴더 `dir`("" = 볼트 맨 위)에 새 markdown 문서를 만든다. 이름 규칙(.md 붙이기)·중복 검사·내용(`# 제목`)은 core.
+#[tauri::command]
+fn create_document(state: State<VaultState>, dir: String, name: String) -> Res<Created> {
+    let path = leaf_core::vault::create_document(root_of(&state)?, &dir, &name)?;
+    created(&state, path)
+}
+
+/// 폴더 `parent`("" = 볼트 맨 위)에 빈 폴더를 만든다 (core).
+#[tauri::command]
+fn create_folder(state: State<VaultState>, parent: String, name: String) -> Res<Created> {
+    let path = leaf_core::vault::create_folder(root_of(&state)?, &parent, &name)?;
+    created(&state, path)
+}
+
+/// 새 문서 이름 제안 ("새 문서", "새 문서 2" …, 확장자 없이) (core)
+#[tauri::command]
+fn suggest_document_name(state: State<VaultState>, dir: String) -> Res<String> {
+    Ok(leaf_core::vault::suggest_document_name(root_of(&state)?, &dir))
+}
+
+/// 새 폴더 이름 제안 ("새 폴더", "새 폴더 2" …) (core)
+#[tauri::command]
+fn suggest_folder_name(state: State<VaultState>, parent: String) -> Res<String> {
+    Ok(leaf_core::vault::suggest_folder_name(root_of(&state)?, &parent))
 }
 
 /// 파일을 지운다 (폴더 불가). 지운 뒤 트리를 새로 스캔해서 돌려준다.
@@ -493,7 +521,7 @@ pub fn run() {
         })
         .register_uri_scheme_protocol("leaf", |ctx, req| scheme::handle(ctx, req))
         .invoke_handler(tauri::generate_handler![
-            initial_vault, open_vault, vault_list, vault_forget, last_vault, path_state, create_text, delete_file, move_preview, move_entry, vault_titles, refresh_vault, vault_tree, home_path, resolve_wikilink, resolve_relative_link, doc_title, read_text, write_text,
+            initial_vault, open_vault, vault_list, vault_forget, last_vault, path_state, create_document, create_folder, suggest_document_name, suggest_folder_name, delete_file, move_preview, move_entry, vault_titles, refresh_vault, vault_tree, home_path, resolve_wikilink, resolve_relative_link, doc_title, read_text, write_text,
             search, backlinks, outgoing_links,
             git_sync, git_provider,
             conn_services, conn_list, conn_token, conn_device_start, conn_device_wait, conn_device_cancel, conn_remove, conn_repos, conn_for_vault, conn_set_vault, conn_for_url, conn_migrate_legacy,

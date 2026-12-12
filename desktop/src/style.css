@@ -276,3 +276,15 @@ body.tree-dragging .row:hover { background: none; }
 .move-item { padding: 5px 8px; border-radius: var(--leaf-radius-sm); cursor: default; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .move-item:hover { background: var(--leaf-hover); }
 .move-item.sel { background: var(--leaf-accent-soft); color: var(--leaf-accent); }
+
+/* 트리에서 고른 폴더 (새 문서를 만들 위치) */
+.row.selected { background: var(--leaf-hover); }
+/* 새 문서·새 폴더 */
+.new-dialog .where { display: flex; align-items: center; gap: var(--leaf-space-sm); }
+.new-dialog .where .muted { padding: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.link-btn { border: 0; background: none; padding: 0; color: var(--leaf-accent); cursor: pointer; flex: none; }
+.link-btn:hover { text-decoration: underline; }
+.name-field { display: flex; align-items: center; gap: 4px; }
+.name-field input { flex: 1; min-width: 0; }
+.name-field .suffix { color: var(--leaf-muted); }
+.new-dialog .err:empty { display: none; }

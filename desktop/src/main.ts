@@ -73,6 +73,7 @@ const state = {
   externalChange: false, // 편집 중인 파일이 바깥에서 바뀜
   selfWriteAt: 0,
   newDoc: null as { path: string; content: string } | null, // 방금 만든 문서 (아무것도 안 쓰고 취소하면 지운다)
+  treeDir: null as string | null, // 트리에서 고른(누르거나 우클릭한) 폴더. 새 문서를 만들 위치. 문서를 열면 지운다
 };
 
 const el = {
@@ -82,6 +83,7 @@ const el = {
   btnBack: $<HTMLButtonElement>("btn-back"), btnForward: $<HTMLButtonElement>("btn-forward"),
   btnEdit: $<HTMLButtonElement>("btn-edit"), btnSave: $<HTMLButtonElement>("btn-save"), btnCancel: $<HTMLButtonElement>("btn-cancel"),
   btnHome: $<HTMLButtonElement>("btn-home"), vaultName: $("vault-name"),
+  btnNewDoc: $<HTMLButtonElement>("btn-new-doc"),
   gitLine: $("git-line"), gitText: $("git-text"),
   vaultSwitch: $<HTMLButtonElement>("vault-switch"), banner: $("banner"),
   blHead: $("backlinks-head"), blList: $("backlinks-list"), bl: $("backlinks"),
@@ -129,6 +131,8 @@ async function openVault(path: string) {
     el.vaultName.textContent = info.name;
     el.vaultSwitch.dataset.tip = info.root;
     el.btnHome.disabled = !info.home;
+    el.btnNewDoc.disabled = false;
+    state.treeDir = null;
     el.viewer.hidden = true; el.empty.hidden = true;
     renderTree();
     Object.assign(auto, { paused: false, offline: false, fail: "", failToasted: false, lastSync: 0 });
@@ -166,6 +170,7 @@ async function chooseFolder() {
 // 볼트 이름(▾)을 누르면 최근에 연 볼트와 복제한 볼트를 보여 준다. 목록은 앱 설정 폴더의 vaults.json (recent.rs).
 
 const IS_WINDOWS = navigator.userAgent.includes("Windows");
+if (IS_WINDOWS) $("btn-new-doc").dataset.tip = "새 문서 (Ctrl+N)";
 const ICON_DOWNLOAD = '<svg viewBox="0 0 24 24"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><path d="m7 10 5 5 5-5"/><path d="M12 15V3"/></svg>';
 const ICON_FOLDER_PLUS = '<svg viewBox="0 0 24 24"><path d="M12 10v6"/><path d="M9 13h6"/><path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z"/></svg>';
 
@@ -307,7 +312,7 @@ function renderTree() {
 /** 트리 한 줄. `pinned`(맨 위의 홈·변경 기록)는 끌어 옮기지 않는다. */
 function row(depth: number, label: string, path: string, isDir: boolean, open?: boolean, gitStatus?: string, kind?: FileKind, pinned = false): HTMLElement {
   const r = document.createElement("div");
-  r.className = "row" + (!isDir && state.current?.path === path ? " active" : "");
+  r.className = "row" + (!isDir && state.current?.path === path ? " active" : "") + (isDir && state.treeDir === path ? " selected" : "");
   r.dataset.path = path;
   if (isDir) r.dataset.dir = "1";
   if (pinned) r.dataset.pinned = "1";
@@ -327,6 +332,7 @@ function row(depth: number, label: string, path: string, isDir: boolean, open?: 
   r.addEventListener("click", () => {
     if (isDir) {
       if (state.expanded.has(path)) state.expanded.delete(path); else state.expanded.add(path);
+      state.treeDir = path;
       renderTree();
     } else void navigate(path);
   });
@@ -492,37 +498,78 @@ window.addEventListener("click", (e) => {
 // 우클릭 메뉴: 트랙패드로 끌기 불편할 때를 위한 "이동…"
 const ICON_MOVE = '<svg viewBox="0 0 24 24"><path d="M2 9V5a2 2 0 0 1 2-2h3.9a2 2 0 0 1 1.69.9l.81 1.2a2 2 0 0 0 1.67.9H20a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2v-1"/><path d="M2 13h10"/><path d="m9 16 3-3-3-3"/></svg>';
 el.tree.addEventListener("contextmenu", (e) => {
-  const r = (e.target as HTMLElement).closest<HTMLElement>(".row");
   e.preventDefault(); // 웹뷰 기본 메뉴(새로고침 등)는 띄우지 않는다
-  if (!r?.dataset.path || r.dataset.pinned) return;
+  if (!state.vault) return;
+  const r = (e.target as HTMLElement).closest<HTMLElement>(".row");
+  const at = { x: e.clientX, y: e.clientY };
+  if (!r?.dataset.path) {
+    // 빈 공간 = 볼트 맨 위
+    popover(at, "context-menu", (box, close) => {
+      box.append(
+        menuItem(ICON_FILE_PLUS, "새 문서", () => { close(); void openNewDocDialog(""); }),
+        menuItem(ICON_FOLDER_NEW, "새 폴더", () => { close(); void openNewFolderDialog(""); }),
+      );
+    });
+    return;
+  }
   const path = r.dataset.path;
   const isDir = r.dataset.dir === "1";
-  popover({ x: e.clientX, y: e.clientY }, "context-menu", (box, close) => {
-    box.append(menuItem(ICON_MOVE, "이동…", () => { close(); void pickMoveTarget(path, isDir); }));
+  if (isDir) { state.treeDir = path; renderTree(); }
+  popover(at, "context-menu", (box, close) => {
+    if (isDir) {
+      box.append(
+        menuItem(ICON_FILE_PLUS, "새 문서", () => { close(); void openNewDocDialog(path); }),
+        menuItem(ICON_FOLDER_NEW, "새 폴더", () => { close(); void openNewFolderDialog(path); }),
+      );
+    } else {
+      box.append(menuItem(ICON_FILE_PLUS, "같은 폴더에 새 문서", () => { close(); void openNewDocDialog(parentDir(path)); }));
+    }
+    if (!r.dataset.pinned) { // 맨 위의 홈·변경 기록은 옮기지 않는다
+      const sep = document.createElement("div");
+      sep.className = "sep";
+      box.append(sep, menuItem(ICON_MOVE, "이동…", () => { close(); void pickMoveTarget(path, isDir); }));
+    }
   });
 });
 
-/** 옮길 폴더를 고르는 창 (놓을 수 없는 폴더는 빼고 보인다). */
-function pickMoveTarget(from: string, isDir: boolean): Promise<void> {
+/** 볼트의 모든 폴더 경로 ("" = 볼트 맨 위가 처음). */
+function allDirs(): string[] {
   const dirs: string[] = [""];
   const walk = (nodes: FileNode[]) => {
     for (const n of nodes) if (n.kind === "directory") { dirs.push(n.path); if (n.children) walk(n.children); }
   };
   walk(state.tree);
-  const options = dirs.filter((d) => canMoveTo(from, d));
+  return dirs;
+}
+
+/** 옮길 폴더를 고르는 창 (놓을 수 없는 폴더는 빼고 보인다). */
+async function pickMoveTarget(from: string, isDir: boolean): Promise<void> {
+  const chosen = await chooseDirDialog({
+    title: "이동", ok: "이동",
+    message: `${baseName(from)}${isDir ? "/" : ""}을(를) 옮길 폴더를 고르세요.`,
+    options: allDirs().filter((d) => canMoveTo(from, d)),
+  });
+  if (chosen !== null) await moveEntry(from, chosen);
+}
+
+/** 폴더 하나를 고르는 창 (이동, 새 문서·새 폴더 위치). 고른 폴더("" = 볼트 맨 위), 취소하면 null. */
+function chooseDirDialog(opts: { title: string; message: string; ok: string; options: string[]; initial?: string }): Promise<string | null> {
+  const options = opts.options;
   let chosen: string | null = null;
   return new Promise((resolve) => {
     dialog((box, close) => {
       box.classList.add("move-dialog");
-      box.innerHTML = `<h3>이동</h3><div class="muted" style="padding:0"></div>
+      box.innerHTML = `<h3></h3><div class="muted" style="padding:0"></div>
         <input id="m-filter" type="search" placeholder="폴더 찾기" spellcheck="false">
         <div id="m-list" class="move-list" role="listbox"></div>
-        <div class="buttons"><button id="m-cancel">취소</button><button id="m-ok" class="primary" disabled>이동</button></div>`;
-      box.querySelector(".muted")!.textContent = `${baseName(from)}${isDir ? "/" : ""}을(를) 옮길 폴더를 고르세요.`;
+        <div class="buttons"><button id="m-cancel">취소</button><button id="m-ok" class="primary" disabled></button></div>`;
+      box.querySelector("h3")!.textContent = opts.title;
+      box.querySelector(".muted")!.textContent = opts.message;
       const filter = box.querySelector<HTMLInputElement>("#m-filter")!;
       const list = box.querySelector<HTMLElement>("#m-list")!;
       const ok = box.querySelector<HTMLButtonElement>("#m-ok")!;
-      let sel: string | null = null;
+      ok.textContent = opts.ok;
+      let sel: string | null = opts.initial !== undefined && options.includes(opts.initial) ? opts.initial : null;
       const shown = () => {
         const q = filter.value.trim().toLowerCase();
         return options.filter((d) => !q || d.toLowerCase().includes(q));
@@ -541,7 +588,7 @@ function pickMoveTarget(from: string, isDir: boolean): Promise<void> {
           item.addEventListener("dblclick", () => { sel = d; submit(); });
           list.append(item);
         }
-        if (!items.length) list.innerHTML = '<div class="muted">옮길 수 있는 폴더가 없습니다</div>';
+        if (!items.length) list.innerHTML = '<div class="muted">고를 수 있는 폴더가 없습니다</div>';
         ok.disabled = sel === null;
         list.querySelector(".sel")?.scrollIntoView({ block: "nearest" });
       };
@@ -549,7 +596,7 @@ function pickMoveTarget(from: string, isDir: boolean): Promise<void> {
       filter.addEventListener("input", draw);
       filter.addEventListener("keydown", (e) => {
         if (e.key === "Enter") submit();
-        else if (e.key === "Escape") close();
+        else if (e.key === "Escape") { e.stopPropagation(); close(); }
         else if (e.key === "ArrowDown" || e.key === "ArrowUp") {
           e.preventDefault();
           const items = shown();
@@ -563,7 +610,7 @@ function pickMoveTarget(from: string, isDir: boolean): Promise<void> {
       box.querySelector("#m-cancel")!.addEventListener("click", close);
       draw();
       filter.focus();
-    }, () => { if (chosen !== null) void moveEntry(from, chosen).finally(resolve); else resolve(); });
+    }, () => resolve(chosen));
   });
 }
 
@@ -643,6 +690,7 @@ function applyMovedPaths(from: string, to: string) {
   state.back = state.back.map(fix);
   state.forward = state.forward.map(fix);
   if (state.newDoc) state.newDoc = fix(state.newDoc);
+  if (state.treeDir !== null) state.treeDir = remap(state.treeDir);
   state.expanded = new Set([...state.expanded].map(remap));
   if (backlinksFor) backlinksFor = remap(backlinksFor);
   updateToolbar();
@@ -657,6 +705,7 @@ async function navigate(path: string, hash = "", opts: { push?: boolean } = {}) 
 }
 
 async function show(path: string, hash: string, bust = false) {
+  if (state.current?.path !== path) state.treeDir = null; // 다른 문서를 열면 폴더 선택을 푼다
   state.current = { path, hash };
   state.editing = false; state.dirty = false; setExternalChange(false);
   el.empty.hidden = true; el.editor.hidden = true; el.viewer.hidden = false;
@@ -755,28 +804,197 @@ async function handleLink(href: string, raw: string) {
   }
 }
 
-/** 없는 위키링크: 링크한 문서와 같은 폴더에 새 md를 만들고 편집 모드로 연다. */
+/** 없는 위키링크: 링크한 문서와 같은 폴더에 새 md를 만들고 편집 모드로 연다.
+ *  `[[하위/이름]]`이면 그 하위 폴더(없으면 만든다)에 만든다. 이름 규칙·중복 검사는 core. */
 async function offerCreate(name: string) {
-  const clean = name.replace(/\.md$/i, "").replace(/[\\:*?"<>|]/g, "").trim();
-  if (/[\\:*?"<>|]/.test(name)) { toast("문서 이름에 사용할 수 없는 문자가 있습니다.", true); return; }
-  if (!clean || clean.split("/").some((seg) => seg === ".." || seg === ".")) {
-    toast(`문서를 찾을 수 없습니다: ${name}`, true);
-    return;
-  }
-  if (!(await ask(`${clean}.md 문서가 아직 없습니다. 현재 문서와 같은 폴더에 만듭니다.`, { title: "새 문서를 만들까요?", okLabel: "만들기", cancelLabel: "취소" }))) return;
-  const dir = state.current?.path.includes("/") ? state.current.path.replace(/\/[^/]*$/, "/") : "";
-  const path = `${dir}${clean}.md`;
+  const segs = name.split("/").map((x) => x.trim()).filter(Boolean);
+  const base = segs.pop();
+  if (!base || segs.some((x) => x === ".." || x === ".")) { toast(`문서를 찾을 수 없습니다: ${name}`, true); return; }
+  const file = /\.(md|markdown)$/i.test(base) ? base : `${base}.md`;
+  if (!(await ask(`${file} 문서가 아직 없습니다. 현재 문서와 같은 폴더에 만듭니다.`, { title: "새 문서를 만들까요?", okLabel: "만들기", cancelLabel: "취소" }))) return;
   try {
-    if (!(await confirmDiscard())) return;
-    const content = `# ${baseName(clean)}\n\n`;
-    state.tree = await invoke<FileNode[]>("create_text", { path, content });
-    await loadTitles();
-    await navigate(path);
+    let dir = state.current ? parentDir(state.current.path) : "";
+    for (const seg of segs) { // 링크에 적힌 하위 폴더
+      const next = dir ? `${dir}/${seg}` : seg;
+      const node = findNode(state.tree, next);
+      if (!node) await invoke<Created>("create_folder", { parent: dir, name: seg });
+      else if (node.kind !== "directory") throw new Error(`폴더가 아님: ${next}`);
+      dir = next;
+    }
+    await openCreatedDoc(await invoke<Created>("create_document", { dir, name: base }));
+  } catch (e) { toast(errMsg(e), true); }
+}
+
+// ---------------------------------------------------------------- 새 문서·새 폴더
+// 이름 규칙(금지 문자, .md 붙이기)과 중복 검사는 core(`create_document`, `create_folder`)가 한다. 오류 메시지도 core 것을 그대로 보인다.
+
+const ICON_FILE_PLUS = '<svg viewBox="0 0 24 24"><path d="M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z"/><path d="M14 2v4a2 2 0 0 0 2 2h4"/><path d="M9 15h6"/><path d="M12 18v-6"/></svg>';
+const ICON_FOLDER_NEW = ICON_FOLDER_PLUS;
+
+/** command 결과: 만든 항목의 볼트 상대 경로 + 만든 뒤 새로 스캔한 트리 */
+interface Created { path: string; tree: FileNode[] }
+
+/** 새 문서를 만들 폴더: 트리에서 고른 폴더 > 열린 문서의 폴더 > 볼트 맨 위. */
+function newDocDir(): string {
+  const d = state.treeDir;
+  if (d !== null && (d === "" || findNode(state.tree, d)?.kind === "directory")) return d;
+  if (state.current && findNode(state.tree, state.current.path)) return parentDir(state.current.path);
+  return "";
+}
+
+/** 이름 입력 대화상자 (새 문서·새 폴더 공용). 위치를 보여 주고 바꿀 수 있다.
+ *  `create(dir, name)`이 오류를 던지면 그 메시지를 입력칸 아래에 보이고 닫지 않는다. 만든 결과, 취소하면 null. */
+function nameDialog(opts: {
+  title: string; ok: string; dir: string; placeholder: string; suffix?: string;
+  suggest?: (dir: string) => Promise<string>;
+  create: (dir: string, name: string) => Promise<Created>;
+}): Promise<Created | null> {
+  return new Promise((resolve) => {
+    let result: Created | null = null;
+    let dir = opts.dir;
+    dialog((box, close) => {
+      box.classList.add("new-dialog");
+      box.innerHTML = `<h3></h3>
+        <div class="where"><span class="muted"></span><button id="n-where" class="link-btn">바꾸기…</button></div>
+        <div class="name-field"><input id="n-name" spellcheck="false" autocomplete="off"><span class="suffix"></span></div>
+        <div class="err" id="n-err"></div>
+        <div class="buttons"><button id="n-cancel">취소</button><button id="n-ok" class="primary"></button></div>`;
+      box.querySelector("h3")!.textContent = opts.title;
+      box.querySelector("#n-ok")!.textContent = opts.ok;
+      const where = box.querySelector<HTMLElement>(".where .muted")!;
+      const input = box.querySelector<HTMLInputElement>("#n-name")!;
+      const suffix = box.querySelector<HTMLElement>(".suffix")!;
+      const err = box.querySelector<HTMLElement>("#n-err")!;
+      const ok = box.querySelector<HTMLButtonElement>("#n-ok")!;
+      input.placeholder = opts.placeholder;
+      suffix.textContent = opts.suffix ?? "";
+      suffix.hidden = !opts.suffix;
+      let edited = false; // 사용자가 이름을 고쳤으면 위치를 바꿔도 제안으로 덮어쓰지 않는다
+      const showWhere = () => { where.textContent = `위치: ${dir ? `${dir}/` : `${state.vault?.name ?? "볼트"} (맨 위)`}`; };
+      const suggest = async () => {
+        if (!opts.suggest || edited) return;
+        try {
+          const name = (await opts.suggest(dir)).replace(/\.md$/i, ""); // .md는 회색 글씨로 따로 보인다
+          if (edited) return;
+          input.value = name;
+        } catch { /* 제안이 없으면 비워 둔다 */ }
+        input.focus(); input.select();
+      };
+      const submit = async () => {
+        const name = input.value.trim();
+        if (!name || ok.disabled) { input.focus(); return; }
+        ok.disabled = true; box.dataset.busy = "1";
+        try {
+          result = await opts.create(dir, name);
+          delete box.dataset.busy;
+          close();
+        } catch (e) {
+          err.textContent = errMsg(e);
+          input.focus();
+        } finally { ok.disabled = false; delete box.dataset.busy; }
+      };
+      input.addEventListener("input", () => { edited = true; err.textContent = ""; });
+      input.addEventListener("keydown", (e) => {
+        if (e.key === "Enter" && !e.isComposing) { e.preventDefault(); void submit(); }
+        else if (e.key === "Escape") close();
+      });
+      box.querySelector("#n-where")!.addEventListener("click", async () => {
+        const picked = await chooseDirDialog({ title: "위치", ok: "고르기", message: "만들 폴더를 고르세요.", options: allDirs(), initial: dir });
+        if (picked !== null && picked !== dir) { dir = picked; err.textContent = ""; showWhere(); await suggest(); }
+        input.focus();
+      });
+      ok.addEventListener("click", () => void submit());
+      box.querySelector("#n-cancel")!.addEventListener("click", close);
+      showWhere();
+      input.focus();
+      void suggest();
+    }, () => resolve(result));
+  });
+}
+
+/** 만든 뒤 공통 처리: 트리·제목 갱신, 감시 알림은 내가 한 것으로 본다. */
+async function afterCreate(c: Created) {
+  state.selfWriteAt = Date.now();
+  state.tree = c.tree;
+  await loadTitles();
+}
+
+/** "새 문서" (사이드바 버튼, ⌘N/Ctrl+N, 우클릭 메뉴). dir을 주지 않으면 `newDocDir()`. */
+async function openNewDocDialog(dir?: string) {
+  if (!state.vault) return;
+  const created = await nameDialog({
+    title: "새 문서", ok: "만들기", dir: dir ?? newDocDir(), placeholder: "문서 이름", suffix: ".md",
+    suggest: (d) => invoke<string>("suggest_document_name", { dir: d }),
+    create: (d, name) => invoke<Created>("create_document", { dir: d, name }),
+  });
+  if (created) await openCreatedDoc(created);
+}
+
+/** 방금 만든 문서를 열고 편집 모드로 들어간다. 아무것도 쓰지 않고 떠나면 지운다 (state.newDoc). */
+async function openCreatedDoc(c: Created) {
+  try {
+    await afterCreate(c); // 먼저 트리를 바꾼다: 아래 confirmDiscard가 이전의 빈 새 문서를 지우면 트리를 다시 받는다
+    if (!(await confirmDiscard())) { // 편집 중인 문서를 버리지 않으면 열지만 않는다 (새 문서는 트리에 남는다)
+      renderTree(); refreshGit();
+      return;
+    }
+    state.treeDir = null;
+    await navigate(c.path);
+    if (state.current?.path !== c.path) return;
     await startEdit();
-    state.newDoc = { path, content };
+    if (!state.editing) return;
+    state.newDoc = { path: c.path, content: el.editor.value };
+    placeCaretAfterTitle();
     refreshGit();
   } catch (e) { toast(errMsg(e), true); }
 }
+
+/** 커서를 제목(첫 `# ` 줄) 다음 줄에 둔다. 다음 줄이 없으면 만든다. 제목이 없으면 맨 끝. */
+function placeCaretAfterTitle() {
+  const v = el.editor.value;
+  const m = /^#[ \t].*$/m.exec(v);
+  let pos = v.length;
+  if (m) {
+    const eol = m.index + m[0].length;
+    if (eol >= v.length) { el.editor.value = v + "\n"; pos = eol + 1; }
+    else pos = eol + 1; // 줄바꿈 다음
+    // 제목 다음이 빈 줄이고 그다음도 비어 있으면(템플릿 "# 제목\n\n") 빈 줄 한 칸 띄운 자리에 둔다
+    const rest = el.editor.value.slice(pos);
+    if (/^\n/.test(rest) && rest.trim() === "") pos += 1;
+  }
+  el.editor.setSelectionRange(pos, pos);
+  el.editor.focus();
+}
+
+/** "새 폴더": 만든 뒤 트리에서 펼쳐 보이고 그 폴더를 고른 상태로 둔다. */
+async function openNewFolderDialog(parent?: string) {
+  if (!state.vault) return;
+  const created = await nameDialog({
+    title: "새 폴더", ok: "만들기", dir: parent ?? newDocDir(), placeholder: "폴더 이름",
+    suggest: (d) => invoke<string>("suggest_folder_name", { parent: d }),
+    create: (d, name) => invoke<Created>("create_folder", { parent: d, name }),
+  });
+  if (!created) return;
+  await afterCreate(created);
+  expandTo(created.path);
+  state.expanded.add(created.path);
+  state.treeDir = created.path;
+  renderTree();
+  el.tree.querySelector<HTMLElement>(`.row[data-path="${CSS.escape(created.path)}"]`)?.scrollIntoView({ block: "nearest" });
+  refreshGit();
+}
+
+/** ⌘N/Ctrl+N. 다른 대화상자가 떠 있으면 무시한다. */
+function newDocShortcut() {
+  if (!state.vault || document.querySelector(".overlay, .popover")) return;
+  void openNewDocDialog();
+}
+// 문서(iframe)에 포커스가 있을 때의 단축키는 bridge.js가 postMessage로 넘긴다.
+window.addEventListener("message", (ev) => {
+  if (ev.source !== el.viewer.contentWindow) return;
+  const data = ev.data as { leaf?: string; key?: string } | null;
+  if (data?.leaf === "key" && data.key === "n") newDocShortcut();
+});
 
 // ---------------------------------------------------------------- 편집
 
@@ -2340,6 +2558,7 @@ $("btn-open").addEventListener("click", () => void chooseFolder());
 $("btn-open-empty").addEventListener("click", () => void chooseFolder());
 $("btn-clone-empty").addEventListener("click", openCloneDialog);
 $("btn-clone").addEventListener("click", openCloneDialog);
+el.btnNewDoc.addEventListener("click", () => void openNewDocDialog());
 $("btn-settings").addEventListener("click", openSettingsDialog);
 el.vaultSwitch.addEventListener("click", () => void openVaultMenu());
 el.btnHome.addEventListener("click", () => state.vault?.home && void navigate(state.vault.home));
@@ -2356,6 +2575,7 @@ window.addEventListener("keydown", (e) => {
   const mod = e.metaKey || e.ctrlKey;
   if (!mod) return;
   if (e.key === "k") { e.preventDefault(); el.search.focus(); el.search.select(); }
+  else if (e.key.toLowerCase() === "n" && !e.shiftKey && !e.altKey) { e.preventDefault(); newDocShortcut(); }
   else if (e.key === "s" && state.editing) { e.preventDefault(); void saveEdit(); }
   else if (e.key === "e" && !state.editing) { e.preventDefault(); void startEdit(); }
   else if (e.key === "[") { e.preventDefault(); void goBack(); }

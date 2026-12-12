@@ -13,4 +13,12 @@
     e.preventDefault();
     parent.postMessage({ leaf: 'link', href: a.href, raw: raw }, '*');
   }, true);
+  // 앱 단축키: 문서에 포커스가 있으면 앱 창이 키를 받지 못하므로 넘긴다 (⌘N/Ctrl+N = 새 문서).
+  document.addEventListener('keydown', function (e) {
+    if (!(e.metaKey || e.ctrlKey) || e.shiftKey || e.altKey) return;
+    var k = (e.key || '').toLowerCase();
+    if (k !== 'n') return;
+    e.preventDefault();
+    parent.postMessage({ leaf: 'key', key: k }, '*');
+  }, true);
 })();
