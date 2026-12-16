@@ -36,7 +36,7 @@ struct SearchHit: Identifiable, Hashable, Sendable {
 }
 
 enum VaultScanner {
-    /// 트리에서 제외할 폴더 (숨김 파일은 별도로 제외됨)
+    /// 트리에서 제외할 폴더 (숨김 파일·Office 잠금 파일 등은 `JunkFiles`가 제외함)
     private static let ignoredDirectories: Set<String> = ["node_modules"]
 
     static func scan(root: URL) -> VaultSnapshot {
@@ -347,6 +347,8 @@ enum VaultScanner {
 
         var nodes: [FileNode] = []
         for url in urls.map(\.standardizedFileURL) {
+            // skipsHiddenFiles는 `.`으로 시작하는 이름을 이미 빼지만, Office 잠금 파일(`~$`)·Thumbs.db 등은 여기서 뺀다.
+            guard !JunkFiles.isHiddenInVault(name: url.lastPathComponent) else { continue }
             let isDirectory = (try? url.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) ?? false
             if isDirectory {
                 guard !ignoredDirectories.contains(url.lastPathComponent) else { continue }

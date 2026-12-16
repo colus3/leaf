@@ -238,6 +238,8 @@ enum LeafGit {
             guard let delta else { continue }
             let path = delta.pointee.new_file.path ?? delta.pointee.old_file.path
             guard let path else { continue }
+            // 추적하지 않는 부산물 파일은 커밋하지 않으므로 변경으로 세지 않는다.
+            if flags & ~GIT_STATUS_WT_NEW.rawValue == 0, JunkFiles.isUnstageable(path: String(cString: path)) { continue }
 
             let kind: GitFileChange.Kind
             if flags & GIT_STATUS_CONFLICTED.rawValue != 0 {
@@ -415,7 +417,8 @@ enum LeafGit {
         var index: OpaquePointer?
         try check(git_repository_index(&index, repo))
         defer { git_index_free(index) }
-        try check(git_index_add_all(index, nil, 0, nil, nil))
+        // OS·Office 부산물(`~$*`, `.~lock.*#`, .DS_Store, Thumbs.db)은 새로 올리지 않는다. 이미 추적 중이면 그대로 둔다.
+        try check(git_index_add_all(index, nil, 0, skipJunkCallback, UnsafeMutableRawPointer(index)))
         try check(git_index_update_all(index, nil, nil, nil))
         try check(git_index_write(index))
 
@@ -666,6 +669,14 @@ private final class AuthContext: @unchecked Sendable {
     }
 
     var hasCredentials: Bool { credentials != nil }
+}
+
+/// git_index_add_all 콜백: 0이면 추가, 양수면 건너뛴다. payload는 git_index 포인터.
+/// 부산물 파일이라도 이미 인덱스에 있으면(추적 중) 그대로 갱신한다.
+private let skipJunkCallback: git_index_matched_path_cb = { path, _, payload in
+    guard let path, JunkFiles.isUnstageable(path: String(cString: path)) else { return 0 }
+    let index = OpaquePointer(payload)
+    return git_index_get_bypath(index, path, 0) == nil ? 1 : 0
 }
 
 private let credentialCallback: git_credential_acquire_cb = { out, _, usernameFromURL, _, payload in
