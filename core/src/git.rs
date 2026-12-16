@@ -325,6 +325,10 @@ pub fn status(dir: impl AsRef<Path>) -> Result<GitStatus> {
         .filter_map(|e| {
             let path = e.path()?.to_string();
             let s = e.status();
+            // 커밋하지 않을 임시·잠금 파일은 변경 개수에 넣지 않는다
+            if s.is_wt_new() && !s.is_index_new() && crate::vault::is_temp_file(&path) {
+                return None;
+            }
             let status = if s.is_conflicted() {
                 "conflicted"
             } else if s.is_wt_new() && !s.is_index_new() {
@@ -364,13 +368,30 @@ pub fn status(dir: impl AsRef<Path>) -> Result<GitStatus> {
     Ok(GitStatus { branch, has_remote, ahead, behind, entries })
 }
 
-/// 전체 변경을 add 하고 커밋한다. 반환값은 커밋 id (hex).
+/// `index.add_all` 과 같지만 아직 인덱스에 없는 임시·잠금 파일(`vault::is_temp_file`)은 새로 담지 않는다.
+/// 이미 추적 중인 파일은 그대로 갱신한다. 사용자의 .gitignore 는 건드리지 않는다.
+fn add_all_skip_temp<S: AsRef<str>>(index: &mut git2::Index, specs: &[S]) -> Result<()> {
+    let tracked: std::collections::HashSet<Vec<u8>> = index.iter().map(|e| e.path).collect();
+    let mut skip = |path: &Path, _spec: &[u8]| -> i32 {
+        let p = path.to_string_lossy();
+        if crate::vault::is_temp_file(&p) && !tracked.contains(p.as_bytes()) {
+            1 // 건너뜀
+        } else {
+            0 // 추가
+        }
+    };
+    let specs: Vec<&str> = specs.iter().map(|s| s.as_ref()).collect();
+    index.add_all(specs.iter(), git2::IndexAddOption::DEFAULT, Some(&mut skip))?;
+    Ok(())
+}
+
+/// 전체 변경을 add 하고 커밋한다. 임시·잠금 파일(`vault::is_temp_file`)은 이미 추적 중이 아니면 담지 않는다. 반환값은 커밋 id (hex).
 /// author 가 None 이면 git config(user.name/email), 그것도 없으면 "Leaf <leaf@localhost>".
 pub fn commit_all(dir: impl AsRef<Path>, message: &str, author: Option<(&str, &str)>) -> Result<String> {
     isolate_config();
     let repo = Repository::open(dir)?;
     let mut index = repo.index()?;
-    index.add_all(["*"].iter(), git2::IndexAddOption::DEFAULT, None)?;
+    add_all_skip_temp(&mut index, &["*"])?;
     index.update_all(["*"].iter(), None)?; // 삭제 반영
     index.write()?;
     let tree_id = index.write_tree()?;
@@ -418,7 +439,7 @@ pub fn commit_paths(dir: impl AsRef<Path>, message: &str, paths: &[String], auth
             specs.push(format!("{p}/*"));
         }
     }
-    index.add_all(specs.iter(), git2::IndexAddOption::DEFAULT, None)?;
+    add_all_skip_temp(&mut index, &specs)?;
     index.update_all(specs.iter(), None)?; // 삭제 반영
     let tree_id = index.write_tree()?;
     if parent.as_ref().map(|p| p.tree_id() == tree_id).unwrap_or(index.is_empty()) {

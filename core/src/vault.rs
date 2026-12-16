@@ -49,6 +49,21 @@ pub struct FileNode {
 
 /// 트리에서 제외할 폴더 (`.`으로 시작하는 숨김 항목은 항상 제외)
 const IGNORED_DIRS: &[&str] = &["node_modules"];
+
+/// OS·편집기가 자동으로 만드는 임시·잠금 파일인지 (경로를 주면 마지막 이름만 본다).
+/// 볼트 스캔에서 빼고, git `commit_all`·`commit_paths` 가 새로 스테이징하지 않으며, `status` 의 untracked 에서도 뺀다.
+/// - `~$*`: Microsoft Office 잠금 파일 (`~$표.xlsx`)
+/// - `.~lock.*#`: LibreOffice 잠금 파일
+/// - `.DS_Store` (macOS), `Thumbs.db`·`desktop.ini` (Windows, 대소문자 무시)
+pub fn is_temp_file(path: &str) -> bool {
+    let name = path.rsplit(['/', '\\']).next().unwrap_or(path);
+    let lower = name.to_lowercase();
+    name.starts_with("~$")
+        || (name.starts_with(".~lock.") && name.ends_with('#'))
+        || name == ".DS_Store"
+        || lower == "thumbs.db"
+        || lower == "desktop.ini"
+}
 /// 홈 문서 후보 (iOS Workspace.homeCandidates 와 동일)
 const HOME_CANDIDATES: &[&str] = &["index.md", "readme.md", "home.md", "wiki/index.md", "wiki/readme.md"];
 
@@ -251,7 +266,8 @@ fn scan_dir(dir: &Path, prefix: &str, files: &mut Vec<FileNode>) -> Result<Vec<F
     for entry in fs::read_dir(dir)? {
         let entry = entry?;
         let name = entry.file_name().to_string_lossy().to_string();
-        if name.starts_with('.') {
+        // 숨김(`.`)과 임시·잠금 파일은 트리·파일 목록·검색 대상에서 뺀다
+        if name.starts_with('.') || is_temp_file(&name) {
             continue;
         }
         let path = if prefix.is_empty() { name.clone() } else { format!("{prefix}/{name}") };

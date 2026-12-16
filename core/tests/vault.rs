@@ -507,3 +507,82 @@ fn git_commit_paths_일부만() {
     git::commit_paths(&a, "all", &[], None).unwrap();
     assert!(git::status(&a).unwrap().entries.is_empty());
 }
+
+#[test]
+fn 임시_잠금_파일_규칙() {
+    use leaf_core::is_temp_file;
+    for p in ["~$표.xlsx", "docs/~$보고서.docx", ".~lock.표.xlsx#", "a/.DS_Store", "Thumbs.db", "THUMBS.DB", "sub/desktop.ini", "Desktop.ini"] {
+        assert!(is_temp_file(p), "{p}");
+    }
+    for p in ["표.xlsx", "a~$b.md", ".~lock.표.xlsx", "thumbs.db.md", "DS_Store", "notes/index.md"] {
+        assert!(!is_temp_file(p), "{p}");
+    }
+}
+
+#[test]
+fn 스캔은_임시_잠금_파일을_뺀다() {
+    let (_d, v) = mk(&[
+        ("index.md", "# 홈\n"),
+        ("표.xlsx", "x"),
+        ("~$표.xlsx", "lock"),
+        (".~lock.표.xlsx#", "lock"),
+        ("docs/Thumbs.db", "x"),
+        ("docs/desktop.ini", "x"),
+        ("docs/.DS_Store", "x"),
+        ("docs/a.md", "# a\n"),
+    ]);
+    let mut paths: Vec<&str> = v.files().iter().map(|f| f.path.as_str()).collect();
+    paths.sort();
+    assert_eq!(paths, ["docs/a.md", "index.md", "표.xlsx"]);
+    let docs = v.tree().iter().find(|n| n.path == "docs").unwrap();
+    assert_eq!(docs.children.as_ref().unwrap().len(), 1);
+}
+
+#[test]
+fn git_임시_잠금_파일은_새로_커밋하지_않는다() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let repo = git2::Repository::init(dir).unwrap();
+    let a = Some(("t", "t@t"));
+    // 이미 추적 중인 Thumbs.db 는 그대로 갱신된다
+    std::fs::write(dir.join("index.md"), "# 홈\n").unwrap();
+    std::fs::write(dir.join("Thumbs.db"), "v1").unwrap();
+    {
+        let mut idx = repo.index().unwrap();
+        idx.add_path(std::path::Path::new("Thumbs.db")).unwrap();
+        idx.write().unwrap();
+    }
+    git::commit_all(dir, "첫 커밋", a).unwrap();
+    let head_has = |p: &str| repo.head().unwrap().peel_to_tree().unwrap().get_path(std::path::Path::new(p)).is_ok();
+    assert!(head_has("index.md") && head_has("Thumbs.db"));
+
+    // 임시 파일만 있으면 status 는 비고 커밋할 것도 없다
+    for f in ["~$표.xlsx", ".~lock.표.xlsx#", ".DS_Store", "sub/desktop.ini"] {
+        let p = dir.join(f);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, "lock").unwrap();
+    }
+    assert_eq!(git::status(dir).unwrap().entries.len(), 0);
+    assert_eq!(git::commit_all(dir, "또", a).unwrap_err().kind, ErrorKind::NothingToCommit);
+
+    // 진짜 변경과 함께 있어도 임시 파일은 빠진다
+    std::fs::write(dir.join("표.xlsx"), "x").unwrap();
+    std::fs::write(dir.join("Thumbs.db"), "v2").unwrap();
+    let st = git::status(dir).unwrap();
+    let mut paths: Vec<&str> = st.entries.iter().map(|e| e.path.as_str()).collect();
+    paths.sort();
+    assert_eq!(paths, ["Thumbs.db", "표.xlsx"]);
+    git::commit_all(dir, "표", a).unwrap();
+    assert!(head_has("표.xlsx"));
+    for f in ["~$표.xlsx", ".~lock.표.xlsx#", ".DS_Store", "sub/desktop.ini"] {
+        assert!(!head_has(f), "{f}");
+    }
+    let tree = repo.head().unwrap().peel_to_tree().unwrap();
+    let blob = tree.get_path(std::path::Path::new("Thumbs.db")).unwrap().to_object(&repo).unwrap().peel_to_blob().unwrap();
+    assert_eq!(blob.content(), b"v2");
+
+    // commit_paths 도 같은 규칙
+    std::fs::write(dir.join("sub/b.md"), "# b\n").unwrap();
+    git::commit_paths(dir, "sub", &["sub".to_string()], a).unwrap();
+    assert!(head_has("sub/b.md") && !head_has("sub/desktop.ini"));
+}

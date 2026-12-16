@@ -213,6 +213,14 @@ folder_name(name) -> Result<String>
 `push` 가 원격이 앞서 있어 거절되면 `rejected`(이전의 `conflict` 에서 바뀜).
 빈 원격: 원격에 현재 브랜치가 없으면 pull 은 `up_to_date` 로 건너뛰고 push 로 브랜치를 만들며 upstream 을 설정한다. 빈 저장소를 clone 하면 성공하고 로컬 브랜치는 `main`(HEAD 가 가리키는 아직 없는 브랜치). 커밋 없는 로컬에 원격이 이미 내용을 가지면 pull 이 원격 브랜치를 체크아웃한다(겹치는 untracked 파일은 `local_changes`).
 
+## 임시·잠금 파일 `vault::is_temp_file(path)` — 2026-12-16
+
+규칙은 이 함수 하나에 있다. 경로를 주면 마지막 이름만 본다.
+- `~$*`(Office 잠금), `.~lock.*#`(LibreOffice 잠금), `.DS_Store`, `Thumbs.db`·`desktop.ini`(대소문자 무시)
+- 볼트 스캔(트리·파일 목록·검색·MCP)에서 뺀다. `.` 으로 시작하는 항목과 `node_modules` 는 원래 숨긴다.
+- git `commit_all`·`commit_paths`(따라서 `sync`)는 이 파일을 새로 스테이징하지 않는다. 이미 추적 중이면 평소대로 갱신한다. `.gitignore` 는 고치지 않는다.
+- `status` 는 untracked 인 이 파일을 항목에 넣지 않는다(변경 개수·`sync` 의 커밋 판단에서 빠진다).
+
 ## 경로만 커밋 `git::commit_paths(dir, message, paths, author) -> String` — 2026-12-07
 
 - `paths` 는 볼트 상대경로(`/` 구분). 폴더면 그 아래 전부. 인덱스를 HEAD 로 되돌린 뒤 경로에 맞는 추가·수정·삭제만 담아 커밋한다.
