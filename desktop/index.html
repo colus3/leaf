@@ -52,6 +52,14 @@
           <div id="empty-msg">폴더를 열어 문서를 읽으세요.</div>
           <div class="actions"><button id="btn-clone-empty">저장소 복제</button><button id="btn-open-empty" class="primary">폴더 열기</button></div>
         </div>
+        <div id="external" hidden>
+          <div id="ext-icon" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z"/><path d="M14 2v4a2 2 0 0 0 2 2h4"/></svg><span id="ext-badge"></span></div>
+          <div id="ext-name"></div>
+          <div id="ext-status"></div>
+          <div id="ext-error" hidden></div>
+          <div class="actions"><button id="ext-reveal"></button><button id="ext-open" class="primary">다시 열기</button></div>
+          <div id="ext-note">다른 앱에서 고쳐 저장하면 Leaf가 변경을 알아채고, 동기화할 때 함께 커밋합니다.</div>
+        </div>
         <iframe id="viewer" hidden></iframe>
         <textarea id="editor" spellcheck="false" hidden></textarea>
       </div>

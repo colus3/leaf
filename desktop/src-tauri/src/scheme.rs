@@ -77,14 +77,18 @@ fn serve_app<R: Runtime>(app: &AppHandle<R>, rest: &str) -> Response<Vec<u8>> {
     serve_raw(&file)
 }
 
-enum Kind {
+/// 볼트 파일을 앱이 어떻게 보여 주는가. **앱 안에서 렌더링할지, OS 기본 앱으로 열지는 여기서만 정한다.**
+pub(crate) enum Kind {
     Markdown,
     Code(Option<String>),
     Html,
-    Other,
+    /// 웹뷰가 그대로 보여 주는 파일 (PDF, 이미지)
+    Inline,
+    /// 앱 안에서 보여 줄 수 없는 파일 (Office, 한글, iWork, 압축, 동영상 등) → OS 기본 앱으로 연다
+    External,
 }
 
-fn kind_of(file: &Path) -> Kind {
+pub(crate) fn kind_of(file: &Path) -> Kind {
     let ext = file.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
     match ext.as_str() {
         "md" | "markdown" => Kind::Markdown,
@@ -100,7 +104,29 @@ fn kind_of(file: &Path) -> Kind {
             };
             Kind::Code(Some(lang.to_string()))
         }
-        _ => Kind::Other,
+        // core FileKind::Pdf·Image 와 같은 목록
+        "pdf" | "png" | "jpg" | "jpeg" | "gif" | "svg" | "webp" | "bmp" | "ico" | "avif" => Kind::Inline,
+        // 모르는 확장자(확장자 없음, .ini, .gitignore 등)는 내용으로 정한다: 텍스트면 앱 안에서, 아니면 기본 앱.
+        _ if looks_like_text(file) => Kind::Code(None),
+        _ => Kind::External,
+    }
+}
+
+/// 앞부분이 NUL 없는 UTF-8이면 텍스트로 본다. (xlsx·pptx·docx·hwpx는 zip, xls·doc·hwp는 OLE라 바이너리)
+fn looks_like_text(file: &Path) -> bool {
+    use std::io::Read;
+    let Ok(f) = std::fs::File::open(file) else { return false };
+    let mut buf = Vec::with_capacity(8192);
+    if f.take(8192).read_to_end(&mut buf).is_err() {
+        return false;
+    }
+    if buf.contains(&0) {
+        return false;
+    }
+    match std::str::from_utf8(&buf) {
+        Ok(_) => true,
+        // 8KB 경계에서 잘린 멀티바이트 문자는 텍스트로 인정한다
+        Err(e) => e.error_len().is_none(),
     }
 }
 
@@ -116,7 +142,8 @@ fn serve_document<R: Runtime>(app: &AppHandle<R>, file: &Path, origin: &str) -> 
             }
             Err(_) => not_found(&file.to_string_lossy()),
         },
-        Kind::Other => serve_raw(file),
+        // External 은 UI가 기본 앱으로 열고 iframe에 싣지 않는다. 직접 요청되면 원본을 준다.
+        Kind::Inline | Kind::External => serve_raw(file),
     }
 }
 

@@ -122,6 +122,26 @@ body.resizing #viewer { pointer-events: none; }
 }
 #empty img { width: 96px; height: 96px; }
 #empty .actions { display: flex; gap: var(--leaf-space-sm); }
+/* 앱 안에서 보여 줄 수 없는 파일(xlsx, pptx …)을 기본 앱으로 열었을 때의 안내 */
+#external {
+  position: absolute; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center;
+  gap: var(--leaf-space-md); padding: var(--leaf-space-lg); text-align: center;
+}
+#external[hidden] { display: none; }
+#ext-icon { position: relative; width: 72px; height: 72px; color: var(--leaf-muted); }
+#ext-icon svg { width: 72px; height: 72px; fill: none; stroke: currentColor; stroke-width: 1.2; stroke-linecap: round; stroke-linejoin: round; }
+#ext-badge {
+  position: absolute; left: 50%; bottom: 14px; transform: translateX(-50%); padding: 1px 5px; border-radius: 4px;
+  font-size: 11px; font-weight: 700; letter-spacing: .02em; color: #fff; background: var(--leaf-muted);
+}
+#ext-badge.excel { background: #1d6f42; }
+#ext-badge.powerpoint { background: #c43e1c; }
+#ext-badge.word { background: #2b579a; }
+#ext-name { font-weight: 600; font-size: 1.1em; word-break: break-all; max-width: 520px; }
+#ext-status { color: var(--leaf-muted); }
+#ext-error { color: var(--leaf-red); max-width: 520px; }
+#ext-note { color: var(--leaf-muted); font-size: var(--leaf-font-size-small); max-width: 420px; }
+#external .actions { display: flex; gap: var(--leaf-space-sm); }
 #editor {
   position: absolute; inset: 0; width: 100%; height: 100%; resize: none; border: 0; border-radius: 0;
   padding: var(--leaf-space-xl) max(var(--leaf-space-xl), calc((100% - var(--leaf-measure)) / 2));

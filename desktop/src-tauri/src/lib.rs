@@ -2,6 +2,7 @@
 //! 비즈니스 로직은 `leaf-core`를 호출하고, 여기서는 연결과 git 서비스 연결 보관(설정 파일 + OS 키체인, connect.rs)만 한다.
 
 mod connect;
+mod external;
 mod recent;
 mod scheme;
 mod vault;
@@ -187,6 +188,24 @@ fn resolve_relative_link(state: State<VaultState>, from: String, href: String) -
 #[tauri::command]
 fn doc_title(state: State<VaultState>, path: String) -> Option<String> {
     state.lock().as_ref()?.title(&path)
+}
+
+/// 앱 안에서 보여 줄 수 없는 파일인가(→ 기본 앱으로 연다)와 안내용 앱 이름. 판단은 scheme.rs `kind_of` 한 곳.
+#[tauri::command]
+fn external_info(state: State<VaultState>, path: String) -> Res<external::ExternalInfo> {
+    external::info(&state, &path)
+}
+
+/// 볼트 파일을 OS 기본 앱으로 연다 (볼트 밖·.git 거절). macOS는 `open` 이 끝날 때까지 기다리므로 백그라운드에서.
+#[tauri::command]
+async fn open_external(app: AppHandle, path: String) -> Res<()> {
+    blocking(move || external::open(&app.state::<VaultState>(), &path)).await
+}
+
+/// 볼트 파일을 Finder(탐색기)에서 보여 준다 (볼트 밖·.git 거절).
+#[tauri::command]
+fn reveal_file(state: State<VaultState>, path: String) -> Res<()> {
+    external::reveal(&state, &path)
 }
 
 #[tauri::command]
@@ -521,7 +540,7 @@ pub fn run() {
         })
         .register_uri_scheme_protocol("leaf", |ctx, req| scheme::handle(ctx, req))
         .invoke_handler(tauri::generate_handler![
-            initial_vault, open_vault, vault_list, vault_forget, last_vault, path_state, create_document, create_folder, suggest_document_name, suggest_folder_name, delete_file, move_preview, move_entry, vault_titles, refresh_vault, vault_tree, home_path, resolve_wikilink, resolve_relative_link, doc_title, read_text, write_text,
+            initial_vault, open_vault, vault_list, vault_forget, last_vault, path_state, create_document, create_folder, suggest_document_name, suggest_folder_name, delete_file, move_preview, move_entry, vault_titles, refresh_vault, vault_tree, home_path, resolve_wikilink, resolve_relative_link, doc_title, read_text, write_text, external_info, open_external, reveal_file,
             search, backlinks, outgoing_links,
             git_sync, git_provider,
             conn_services, conn_list, conn_token, conn_device_start, conn_device_wait, conn_device_cancel, conn_remove, conn_repos, conn_for_vault, conn_set_vault, conn_for_url, conn_migrate_legacy,

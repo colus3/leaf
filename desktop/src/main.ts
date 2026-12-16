@@ -36,6 +36,8 @@ type CloneProgress =
   | { stage: "receiving"; received_objects: number; total_objects: number; received_bytes: number }
   | { stage: "resolving"; indexed_deltas: number; total_deltas: number }
   | { stage: "checkout"; done: number; total: number };
+/** 기본 앱으로 열 파일인가 (external.rs). 판단은 Rust scheme.rs `kind_of` 한 곳에서 한다. */
+interface ExternalInfo { external: boolean; family: "excel" | "powerpoint" | "word" | "other"; app: string | null }
 interface RemoteRepo { full_name: string; owner: string; name: string; description: string | null; private: boolean; clone_url: string; default_branch: string | null; updated_at: string | null }
 
 const $ = <T extends HTMLElement>(id: string) => document.getElementById(id) as T;
@@ -74,12 +76,13 @@ const state = {
   selfWriteAt: 0,
   newDoc: null as { path: string; content: string } | null, // 방금 만든 문서 (아무것도 안 쓰고 취소하면 지운다)
   treeDir: null as string | null, // 트리에서 고른(누르거나 우클릭한) 폴더. 새 문서를 만들 위치. 문서를 열면 지운다
+  external: null as ExternalInfo | null, // 지금 문서가 기본 앱으로 여는 파일이면 그 정보 (안내 화면 표시 중)
 };
 
 const el = {
   tree: $("tree"), results: $("results"), search: $<HTMLInputElement>("search"),
   viewer: $<HTMLIFrameElement>("viewer"), editor: $<HTMLTextAreaElement>("editor"),
-  empty: $("empty"), title: $("doc-title"), dirtyDot: $("dirty-dot"),
+  empty: $("empty"), external: $("external"), title: $("doc-title"), dirtyDot: $("dirty-dot"),
   btnBack: $<HTMLButtonElement>("btn-back"), btnForward: $<HTMLButtonElement>("btn-forward"),
   btnEdit: $<HTMLButtonElement>("btn-edit"), btnSave: $<HTMLButtonElement>("btn-save"), btnCancel: $<HTMLButtonElement>("btn-cancel"),
   btnHome: $<HTMLButtonElement>("btn-home"), vaultName: $("vault-name"),
@@ -133,7 +136,7 @@ async function openVault(path: string) {
     el.btnHome.disabled = !info.home;
     el.btnNewDoc.disabled = false;
     state.treeDir = null;
-    el.viewer.hidden = true; el.empty.hidden = true;
+    el.viewer.hidden = true; el.empty.hidden = true; el.external.hidden = true;
     renderTree();
     Object.assign(auto, { paused: false, offline: false, fail: "", failToasted: false, lastSync: 0 });
     setupAutoTimers();
@@ -154,7 +157,8 @@ async function loadTitles() {
 }
 
 function showEmpty(message: string) {
-  el.viewer.hidden = true; el.editor.hidden = true; el.empty.hidden = false;
+  el.viewer.hidden = true; el.editor.hidden = true; el.external.hidden = true; el.empty.hidden = false;
+  state.external = null;
   $("empty-msg").textContent = message;
   $("btn-open-empty").hidden = !!state.vault; $("btn-clone-empty").hidden = !!state.vault;
   el.title.textContent = ""; el.bl.hidden = true;
@@ -325,7 +329,9 @@ function row(depth: number, label: string, path: string, isDir: boolean, open?: 
   r.append(chev, text);
   if (kind && kind !== "markdown" && kind !== "directory") {
     const k = document.createElement("span");
-    k.className = "kind"; k.textContent = kind === "other" ? "" : kind.toUpperCase();
+    // 그 외 파일은 확장자(XLSX, PPTX, CSV …)로 구분한다
+    const ext = /\.([^./]+)$/.exec(path)?.[1] ?? "";
+    k.className = "kind"; k.textContent = kind === "other" ? ext.toUpperCase().slice(0, 5) : kind.toUpperCase();
     r.append(k);
   }
   if (gitStatus) { const d = document.createElement("span"); d.className = `dot ${gitStatus}`; r.append(d); }
@@ -522,7 +528,10 @@ el.tree.addEventListener("contextmenu", (e) => {
         menuItem(ICON_FOLDER_NEW, "새 폴더", () => { close(); void openNewFolderDialog(path); }),
       );
     } else {
-      box.append(menuItem(ICON_FILE_PLUS, "같은 폴더에 새 문서", () => { close(); void openNewDocDialog(parentDir(path)); }));
+      box.append(
+        menuItem(ICON_EXTERNAL, "기본 앱으로 열기", () => { close(); void openExternal(path, true); }),
+        menuItem(ICON_FILE_PLUS, "같은 폴더에 새 문서", () => { close(); void openNewDocDialog(parentDir(path)); }),
+      );
     }
     if (!r.dataset.pinned) { // 맨 위의 홈·변경 기록은 옮기지 않는다
       const sep = document.createElement("div");
@@ -698,18 +707,30 @@ function applyMovedPaths(from: string, to: string) {
 
 // ---------------------------------------------------------------- 문서 이동
 
+/** 문서를 연다 (사이드바·검색·링크). 앱 안에서 보여 줄 수 없는 파일이면 기본 앱으로 띄운다. */
 async function navigate(path: string, hash = "", opts: { push?: boolean } = {}) {
   if (!(await confirmDiscard())) return;
   if (opts.push !== false && state.current && findNode(state.tree, state.current.path)) { state.back.push(state.current); state.forward = []; }
-  await show(path, hash);
+  await show(path, hash, false, true);
 }
 
-async function show(path: string, hash: string, bust = false) {
+/** 문서를 보여 준다. `launch`: 기본 앱으로 여는 파일이면 앱을 띄운다 (뒤로·앞으로·다시 불러오기에서는 안내만 보인다). */
+async function show(path: string, hash: string, bust = false, launch = false) {
   if (state.current?.path !== path) state.treeDir = null; // 다른 문서를 열면 폴더 선택을 푼다
   state.current = { path, hash };
   state.editing = false; state.dirty = false; setExternalChange(false);
-  el.empty.hidden = true; el.editor.hidden = true; el.viewer.hidden = false;
-  el.viewer.src = docURL(path, hash, bust);
+  const info = isMarkdown(path) ? null : await invoke<ExternalInfo>("external_info", { path }).catch(() => null);
+  if (state.current?.path !== path) return; // 기다리는 동안 다른 문서를 눌렀다
+  state.external = info?.external ? info : null;
+  el.empty.hidden = true; el.editor.hidden = true;
+  el.external.hidden = !state.external; el.viewer.hidden = !!state.external;
+  if (state.external) {
+    el.viewer.src = "about:blank";
+    renderExternal(path, state.external);
+    if (launch) void openExternal(path);
+  } else {
+    el.viewer.src = docURL(path, hash, bust);
+  }
   const node = findNode(state.tree, path);
   el.title.textContent = node ? displayName(node) : baseName(path);
   if (isMarkdown(path)) {
@@ -737,6 +758,52 @@ function startBacklinks() {
   if (path && state.current?.path === path) void loadBacklinks(path);
 }
 el.viewer.addEventListener("load", startBacklinks);
+
+// ---------------------------------------------------------------- 기본 앱으로 열기
+// xlsx·pptx·hwp 처럼 앱 안에서 보여 줄 수 없는 파일. 경로 검사(볼트 밖·.git 거절)와 실행은 Rust(external.rs)가 한다.
+
+const ICON_EXTERNAL = '<svg viewBox="0 0 24 24"><path d="M15 3h6v6"/><path d="M10 14 21 3"/><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/></svg>';
+const appLabel = (info: ExternalInfo) => info.app ?? "기본 앱";
+
+function renderExternal(path: string, info: ExternalInfo) {
+  const ext = /\.([^./]+)$/.exec(path)?.[1] ?? "";
+  const badge = $("ext-badge");
+  badge.textContent = ext.toUpperCase().slice(0, 5);
+  badge.hidden = !ext;
+  badge.className = info.family;
+  $("ext-name").textContent = baseName(path);
+  $("ext-status").textContent = `${appLabel(info)}에서 열 수 있는 파일이에요.`;
+  $("ext-error").hidden = true;
+  $("ext-open").textContent = info.app ? `${info.app}에서 열기` : "기본 앱으로 열기";
+}
+
+/** 기본 앱으로 연다. `toastOnly`: 안내 화면 없이 (우클릭 메뉴에서 다른 문서를 보는 중일 때) 결과만 알린다. */
+async function openExternal(path: string, toastOnly = false) {
+  const onPanel = () => !toastOnly && state.external && state.current?.path === path;
+  if (onPanel()) $("ext-status").textContent = "여는 중…";
+  try {
+    await invoke("open_external", { path });
+    if (onPanel()) {
+      $("ext-status").textContent = `${appLabel(state.external!)}에서 열었어요.`;
+      $("ext-open").textContent = "다시 열기";
+      $("ext-error").hidden = true;
+    } else if (toastOnly) toast(`${baseName(path)}을(를) 기본 앱에서 열었습니다.`);
+  } catch (e) {
+    if (onPanel()) {
+      $("ext-status").textContent = `${appLabel(state.external!)}에서 열지 못했어요.`;
+      $("ext-error").textContent = errMsg(e);
+      $("ext-error").hidden = false;
+      $("ext-open").textContent = "다시 시도";
+    } else toast(errMsg(e), true);
+  }
+}
+
+$("ext-reveal").textContent = IS_WINDOWS ? "탐색기에서 보기" : "Finder에서 보기";
+$("ext-open").addEventListener("click", () => { if (state.current) void openExternal(state.current.path); });
+$("ext-reveal").addEventListener("click", async () => {
+  if (!state.current) return;
+  try { await invoke("reveal_file", { path: state.current.path }); } catch (e) { toast(errMsg(e), true); }
+});
 
 function findNode(nodes: FileNode[], path: string): FileNode | undefined {
   for (const n of nodes) {
@@ -1134,6 +1201,7 @@ async function applyExternalChanges() {
   const gone = !findNode(state.tree, cur.path);
   if (state.editing) setExternalChange(true, gone);
   else if (gone) { toast("이 문서가 삭제되었습니다.", true); if (state.vault?.home && state.vault.home !== cur.path) await show(state.vault.home, "", true); else showEmpty("문서를 선택하세요"); }
+  else if (state.external) $("ext-status").textContent = "파일이 바뀌었어요. 동기화하면 함께 커밋됩니다."; // 다른 앱에서 저장함. 다시 띄우지 않는다
   else { await show(cur.path, cur.hash, true); toast("문서를 새로 불러왔습니다."); }
 }
 
