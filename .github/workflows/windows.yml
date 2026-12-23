@@ -54,7 +54,7 @@ jobs:
 
       # 경로 구분자(\) 같은 Windows 차이를 잡기 위해 테스트도 돌린다.
       - name: 테스트
-        run: cargo test --locked -p leaf-core -p leaf-cli -p leaf-desktop
+        run: cargo test --locked --no-fail-fast -p leaf-core -p leaf-cli -p leaf-desktop
 
       - name: CLI 빌드·smoke test
         run: |
