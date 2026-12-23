@@ -2,6 +2,7 @@
 // 스캔·검색·git은 Tauri command(core)를 호출한다.
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
+import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { ask, open as pickFolder } from "@tauri-apps/plugin-dialog";
 import { openUrl, revealItemInDir } from "@tauri-apps/plugin-opener";
 import "../../design/tokens/tokens.css";
@@ -38,6 +39,13 @@ type CloneProgress =
   | { stage: "checkout"; done: number; total: number };
 /** 기본 앱으로 열 파일인가 (external.rs). 판단은 Rust scheme.rs `kind_of` 한 곳에서 한다. */
 interface ExternalInfo { external: boolean; family: "excel" | "powerpoint" | "word" | "other"; app: string | null }
+/** 바깥에서 연 파일·폴더를 어떻게 열지 (open.rs `OpenAction`) */
+type OpenAction =
+  | { action: "vault"; root: string }
+  | { action: "document"; root: string; path: string }
+  | { action: "loose"; name: string; file: string; dir: string; url_path: string; markdown: boolean }
+  | { action: "external"; name: string };
+type LooseAction = Extract<OpenAction, { action: "loose" }>;
 interface RemoteRepo { full_name: string; owner: string; name: string; description: string | null; private: boolean; clone_url: string; default_branch: string | null; updated_at: string | null }
 
 const $ = <T extends HTMLElement>(id: string) => document.getElementById(id) as T;
@@ -77,6 +85,7 @@ const state = {
   newDoc: null as { path: string; content: string } | null, // 방금 만든 문서 (아무것도 안 쓰고 취소하면 지운다)
   treeDir: null as string | null, // 트리에서 고른(누르거나 우클릭한) 폴더. 새 문서를 만들 위치. 문서를 열면 지운다
   external: null as ExternalInfo | null, // 지금 문서가 기본 앱으로 여는 파일이면 그 정보 (안내 화면 표시 중)
+  loose: null as LooseAction | null, // 볼트 밖 파일 단독 보기 중 (읽기 전용). 이때 current 는 null
 };
 
 const el = {
@@ -122,12 +131,14 @@ const isMarkdown = (p: string) => /\.(md|markdown)$/i.test(p);
 
 // ---------------------------------------------------------------- 볼트 열기
 
-async function openVault(path: string) {
+/** 폴더를 볼트로 연다. `doc` 을 주면 홈 대신 그 문서(볼트 상대 경로)를 연다. */
+async function openVault(path: string, doc?: string) {
   try {
     const info = await invoke<VaultInfo>("open_vault", { path });
     state.vault = info;
     state.tree = await invoke<FileNode[]>("vault_tree");
     await loadTitles();
+    closeLoose();
     state.back = []; state.forward = []; state.current = null; state.editing = false;
     state.expanded.clear();
     localStorage.setItem(LAST_VAULT_KEY, path);
@@ -141,7 +152,8 @@ async function openVault(path: string) {
     Object.assign(auto, { paused: false, offline: false, fail: "", failToasted: false, lastSync: 0 });
     setupAutoTimers();
     void refreshGit().then(() => { if (autoSettings().pull) void runAuto("pull"); });
-    if (info.home) await navigate(info.home, "", { push: false });
+    if (doc) await navigate(doc, "", { push: false });
+    else if (info.home) await navigate(info.home, "", { push: false });
     else showEmpty("열 문서가 없습니다. 왼쪽 트리에서 고르세요.");
   } catch (e) {
     toast(errMsg(e), true);
@@ -157,6 +169,7 @@ async function loadTitles() {
 }
 
 function showEmpty(message: string) {
+  closeLoose();
   el.viewer.hidden = true; el.editor.hidden = true; el.external.hidden = true; el.empty.hidden = false;
   state.external = null;
   $("empty-msg").textContent = message;
@@ -716,6 +729,7 @@ async function navigate(path: string, hash = "", opts: { push?: boolean } = {}) 
 
 /** 문서를 보여 준다. `launch`: 기본 앱으로 여는 파일이면 앱을 띄운다 (뒤로·앞으로·다시 불러오기에서는 안내만 보인다). */
 async function show(path: string, hash: string, bust = false, launch = false) {
+  closeLoose();
   if (state.current?.path !== path) state.treeDir = null; // 다른 문서를 열면 폴더 선택을 푼다
   state.current = { path, hash };
   state.editing = false; state.dirty = false; setExternalChange(false);
@@ -835,6 +849,106 @@ async function goForward() {
   await show(next.path, next.hash);
 }
 
+// ---------------------------------------------------------------- 바깥에서 열기 (끌어다 놓기, Dock, 다음으로 열기, 실행 인자)
+// 경로는 Rust(open.rs)가 OS 이벤트에서 받아 맡겨 두고 `open-request` 로 알린다. 무엇을 할지도 Rust가 정한다:
+// 폴더 → 볼트, 열린 볼트·최근 볼트 안의 파일 → 그 문서, 볼트 밖 → 단독 보기(읽기 전용) 또는 기본 앱.
+
+let openBusy = false; // 시작 중이거나 요청을 처리 중
+let openAgain = false; // 그동안 새 요청이 왔다
+
+async function handleOpenRequest() {
+  if (openBusy) { openAgain = true; return; }
+  openBusy = true;
+  try {
+    do {
+      openAgain = false;
+      try {
+        const a = await invoke<OpenAction | null>("take_open_request");
+        if (a) await runOpenAction(a);
+      } catch (e) { toast(errMsg(e), true); }
+    } while (openAgain);
+  } finally { openBusy = false; }
+}
+void listen("open-request", () => void handleOpenRequest());
+
+/** `hash`: 링크의 앵커 (`[[문서#헤딩]]`) */
+async function runOpenAction(a: OpenAction, hash = "") {
+  switch (a.action) {
+    case "vault":
+      if (await confirmDiscard()) await openVault(a.root);
+      break;
+    case "document":
+      if (state.vault?.root === a.root) await navigate(a.path, hash);
+      else if (await confirmDiscard()) await openVault(a.root, a.path);
+      break;
+    case "loose":
+      if (await confirmDiscard()) showLoose(a, hash);
+      break;
+    case "external":
+      toast(`${a.name}을(를) 기본 앱에서 열었습니다.`);
+      break;
+  }
+}
+
+/** 볼트 밖 파일을 읽기 전용으로 보여 준다. 사이드바(볼트)는 그대로 두고, 뒤로 가면 보던 문서로 돌아간다. */
+function showLoose(a: LooseAction, hash = "") {
+  if (state.current && findNode(state.tree, state.current.path)) { state.back.push(state.current); state.forward = []; }
+  state.current = null; state.external = null; state.treeDir = null; state.loose = a;
+  state.editing = false; state.dirty = false; setExternalChange(false);
+  el.empty.hidden = true; el.editor.hidden = true; el.external.hidden = true; el.viewer.hidden = false;
+  el.viewer.src = `${ORIGIN}${a.url_path}?_=${Date.now()}${hash}`;
+  el.title.textContent = a.markdown ? a.name.replace(/\.(md|markdown)$/i, "") : a.name;
+  el.bl.hidden = true; backlinksFor = null;
+  const t = $("loose-text");
+  t.textContent = "";
+  const b = document.createElement("b");
+  b.textContent = "볼트 밖 파일 · 읽기 전용";
+  t.append(b, ` — ${shortPath(a.file)}`);
+  t.title = a.file;
+  $("loose-banner").hidden = false;
+  renderTree();
+  updateToolbar();
+}
+
+/** 단독 보기를 끝낸다 (다른 문서·볼트를 열 때). */
+function closeLoose() {
+  if (!state.loose) return;
+  state.loose = null;
+  $("loose-banner").hidden = true;
+  void invoke("loose_close").catch(() => {});
+}
+
+$("loose-reveal").textContent = IS_WINDOWS ? "탐색기에서 보기" : "Finder에서 보기";
+$("loose-reveal").addEventListener("click", async () => {
+  if (!state.loose) return;
+  try { await revealItemInDir(state.loose.file); } catch (e) { toast(errMsg(e), true); }
+});
+$("loose-open-folder").addEventListener("click", async () => {
+  const a = state.loose;
+  if (!a) return;
+  // 그 폴더를 볼트로 열고 이 파일을 연다
+  const name = a.file.slice(a.dir.length).replace(/^[\\/]+/, "");
+  await openVault(a.dir, name);
+});
+
+// 끌고 들어오는 동안 "놓으면 열기" 오버레이. 놓은 경로는 Rust가 받으므로 여기서는 보여 주기만 한다.
+// (사이드바 안의 이동은 포인터 이벤트라서 이 이벤트가 오지 않는다)
+{
+  const overlay = $("drop-overlay");
+  const hide = () => (overlay.hidden = true);
+  void getCurrentWebview().onDragDropEvent((ev) => {
+    const p = ev.payload;
+    if (p.type === "enter") {
+      if (!p.paths.length) return;
+      $("drop-sub").textContent = p.paths.length > 1
+        ? `${p.paths.length}개 중 첫 번째만 엽니다 (폴더 우선)`
+        : "폴더는 볼트로, 파일은 문서로 엽니다";
+      overlay.hidden = false;
+    } else if (p.type === "drop" || p.type === "leave") hide();
+  });
+  window.addEventListener("blur", hide);
+}
+
 // ---------------------------------------------------------------- 링크 가로채기
 // 문서(iframe) 안의 bridge.js가 postMessage로 클릭한 링크를 보낸다.
 
@@ -856,6 +970,12 @@ async function handleLink(href: string, raw: string) {
   let path = decodeURIComponent(url.pathname);
   if (["app", "vault", "wikilink"].includes(url.host)) path = `/${url.host}${path}`;
   const hash = url.hash;
+  if (path.startsWith("/loose/")) {
+    // 볼트 밖 단독 보기 문서 안의 링크·위키링크: 그 파일 폴더 기준 (Rust가 폴더 밖을 거절한다)
+    try { await runOpenAction(await invoke<OpenAction>("loose_follow", { rel: path.slice("/loose/".length) }), hash); }
+    catch (e) { toast(errMsg(e), true); }
+    return;
+  }
   if (path.startsWith("/wikilink/")) {
     const name = path.slice("/wikilink/".length);
     const target = await invoke<string | null>("resolve_wikilink", { name });
@@ -2697,17 +2817,29 @@ window.addEventListener("keydown", (e) => {
   window.addEventListener("resize", () => apply(parseInt(sidebar.style.width) || defaultWidth()));
 }
 
-// 시작: 마지막으로 연 볼트를 다시 연다.
+// 시작: 바깥에서 연 경로(앱이 꺼진 상태에서 Dock·다음으로 열기·실행 인자)가 있으면 그것을, 아니면 마지막으로 연 볼트를 연다.
 {
+  openBusy = true; // 시작이 끝날 때까지 들어온 열기 요청은 미뤘다가 처리한다
   void (async () => {
-    await loadConnections();
-    renderSettingsDot();
-    void migrateLegacyTokens();
-    // 실행 인자 > 볼트 목록에서 마지막으로 연 볼트 > 예전 버전이 기억한 볼트
-    const start = (await invoke<string | null>("initial_vault"))
-      ?? (await invoke<string | null>("last_vault").catch(() => null))
-      ?? localStorage.getItem(LAST_VAULT_KEY);
-    if (start) await openVault(start);
-    else showEmpty("폴더를 열어 문서를 읽으세요.");
+    try {
+      await loadConnections();
+      renderSettingsDot();
+      void migrateLegacyTokens();
+      const req = await invoke<OpenAction | null>("take_open_request").catch((e) => { toast(errMsg(e), true); return null; });
+      if (req && (req.action === "vault" || req.action === "document")) {
+        await runOpenAction(req);
+        return;
+      }
+      // LEAF_VAULT > 볼트 목록에서 마지막으로 연 볼트 > 예전 버전이 기억한 볼트
+      const start = (await invoke<string | null>("initial_vault"))
+        ?? (await invoke<string | null>("last_vault").catch(() => null))
+        ?? localStorage.getItem(LAST_VAULT_KEY);
+      if (start) await openVault(start);
+      else showEmpty("폴더를 열어 문서를 읽으세요.");
+      if (req) await runOpenAction(req); // 볼트 밖 파일: 사이드바는 마지막 볼트로 두고 단독 보기
+    } finally {
+      openBusy = false;
+      if (openAgain) void handleOpenRequest();
+    }
   })();
 }

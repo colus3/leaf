@@ -60,8 +60,8 @@ fn checked_path(state: &VaultState, rel: &str) -> Res<PathBuf> {
     let vault = guard.as_ref().ok_or_else(|| LeafError::new(ErrorKind::InvalidPath, "열린 볼트가 없습니다"))?;
     let abs = vault.abs_path(rel)?;
     // 심볼릭 링크로 볼트 밖을 가리키는 경우도 막는다
-    let root = vault.root().canonicalize()?;
-    let real = abs.canonicalize().map_err(|_| LeafError::new(ErrorKind::InvalidPath, format!("파일이 없습니다: {rel}")))?;
+    let root = dunce::canonicalize(vault.root())?;
+    let real = dunce::canonicalize(&abs).map_err(|_| LeafError::new(ErrorKind::InvalidPath, format!("파일이 없습니다: {rel}")))?;
     if !real.starts_with(&root) {
         return Err(LeafError::new(ErrorKind::InvalidPath, format!("볼트 밖 경로: {rel}")));
     }
@@ -91,7 +91,7 @@ pub fn reveal(state: &VaultState, rel: &str) -> Res<()> {
 }
 
 #[cfg(target_os = "macos")]
-fn open_path(abs: &Path) -> Res<()> {
+pub(crate) fn open_path(abs: &Path) -> Res<()> {
     // opener 플러그인은 `open`을 분리 실행해 실패(연결된 앱 없음)를 알 수 없다. 끝날 때까지 기다려 결과를 본다.
     let out = std::process::Command::new("/usr/bin/open")
         .arg(abs)
@@ -112,7 +112,7 @@ fn open_path(abs: &Path) -> Res<()> {
 }
 
 #[cfg(not(target_os = "macos"))]
-fn open_path(abs: &Path) -> Res<()> {
+pub(crate) fn open_path(abs: &Path) -> Res<()> {
     // Windows: ShellExecuteW 결과(연결된 앱 없음 등)가 그대로 오류로 온다.
     tauri_plugin_opener::open_path(abs, None::<&str>)
         .map_err(|e| LeafError::new(ErrorKind::Io, format!("기본 앱으로 열지 못했습니다: {e}")))

@@ -3,6 +3,7 @@
 
 mod connect;
 mod external;
+mod open;
 mod recent;
 mod scheme;
 mod vault;
@@ -32,10 +33,32 @@ fn root_of(state: &VaultState) -> Res<std::path::PathBuf> {
 
 // ---------------------------------------------------------------- 볼트
 
-/// 실행 인자(첫 번째 경로) 또는 LEAF_VAULT 환경 변수로 지정한 시작 볼트. 개발·CLI 연동용.
+/// LEAF_VAULT 환경 변수로 지정한 시작 볼트 (개발용).
+/// 실행 인자의 경로(폴더·파일)는 `open.rs` 가 받아 `take_open_request` 로 넘긴다.
 #[tauri::command]
 fn initial_vault() -> Option<String> {
-    std::env::args().nth(1).filter(|a| !a.starts_with('-')).or_else(|| std::env::var("LEAF_VAULT").ok())
+    std::env::var("LEAF_VAULT").ok().filter(|v| !v.is_empty())
+}
+
+// ---------------------------------------------------------------- 바깥에서 열기 (open.rs)
+
+/// 끌어다 놓기·Dock·"다음으로 열기"·실행 인자로 들어온 경로를 가져가 할 일을 받는다. 없으면 None.
+/// 볼트 밖 Office 등은 여기서 기본 앱으로 연다 (`open` 이 끝날 때까지 기다리므로 백그라운드에서).
+#[tauri::command]
+async fn take_open_request(app: AppHandle) -> Res<Option<open::OpenAction>> {
+    blocking(move || open::take_request(&app)).await
+}
+
+/// 볼트 밖 단독 보기 문서 안의 링크를 따라간다 (그 파일 폴더 안쪽만).
+#[tauri::command]
+async fn loose_follow(app: AppHandle, rel: String) -> Res<open::OpenAction> {
+    blocking(move || open::follow(&app, &rel)).await
+}
+
+/// 단독 보기를 끝낸다 (그 파일을 더는 제공하지 않는다).
+#[tauri::command]
+fn loose_close(app: AppHandle) {
+    open::close_loose(&app)
 }
 
 #[tauri::command]
@@ -523,7 +546,14 @@ fn git_discard(state: State<VaultState>) -> Res<()> {
 }
 
 pub fn run() {
-    tauri::Builder::default()
+    let builder = tauri::Builder::default();
+    // Windows: 두 번째 실행(연결 프로그램으로 열기, 아이콘에 놓기)의 인자를 이미 떠 있는 창에 넘기고 끝낸다. 첫 플러그인이어야 한다.
+    #[cfg(windows)]
+    let builder = builder.plugin(tauri_plugin_single_instance::init(|app, argv, cwd| {
+        let paths = open::paths_from_args(argv, std::path::Path::new(&cwd));
+        app.state::<open::OpenState>().push(app, paths);
+    }));
+    builder
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
         .manage(VaultState::default())
@@ -531,21 +561,42 @@ pub fn run() {
         .manage(ConnState::default())
         .manage(RecentState::default())
         .manage(CloneCancel::default())
+        .manage(open::OpenState::default())
         .setup(|app| {
             // 연결 목록(비밀 아님)은 앱 설정 폴더에. 토큰은 키체인 (connect.rs).
             let dir = app.path().app_config_dir()?;
             app.state::<ConnState>().load(dir.join("connections.json"));
             app.state::<RecentState>().load(dir.join("vaults.json"));
+            // 실행 인자로 받은 경로 (Windows 연결 프로그램·아이콘에 놓기, 터미널에서 `Leaf <경로>`)
+            let cwd = std::env::current_dir().unwrap_or_default();
+            let paths = open::paths_from_args(std::env::args(), &cwd);
+            app.state::<open::OpenState>().push(app.handle(), paths);
             Ok(())
+        })
+        // 창에 파일·폴더를 끌어다 놓기. 경로는 OS 이벤트에서 Rust가 받는다 (프런트는 오버레이만 그린다).
+        // 사이드바 안의 이동은 포인터 이벤트라서 이 이벤트와 겹치지 않는다.
+        .on_window_event(|window, event| {
+            if let tauri::WindowEvent::DragDrop(tauri::DragDropEvent::Drop { paths, .. }) = event {
+                let app = window.app_handle();
+                app.state::<open::OpenState>().push(app, paths.clone());
+            }
         })
         .register_uri_scheme_protocol("leaf", |ctx, req| scheme::handle(ctx, req))
         .invoke_handler(tauri::generate_handler![
-            initial_vault, open_vault, vault_list, vault_forget, last_vault, path_state, create_document, create_folder, suggest_document_name, suggest_folder_name, delete_file, move_preview, move_entry, vault_titles, refresh_vault, vault_tree, home_path, resolve_wikilink, resolve_relative_link, doc_title, read_text, write_text, external_info, open_external, reveal_file,
+            initial_vault, take_open_request, loose_follow, loose_close, open_vault, vault_list, vault_forget, last_vault, path_state, create_document, create_folder, suggest_document_name, suggest_folder_name, delete_file, move_preview, move_entry, vault_titles, refresh_vault, vault_tree, home_path, resolve_wikilink, resolve_relative_link, doc_title, read_text, write_text, external_info, open_external, reveal_file,
             search, backlinks, outgoing_links,
             git_sync, git_provider,
             conn_services, conn_list, conn_token, conn_device_start, conn_device_wait, conn_device_cancel, conn_remove, conn_repos, conn_for_vault, conn_set_vault, conn_for_url, conn_migrate_legacy,
             git_remote, git_set_remote, git_convert_to_https, git_status, git_clone, git_clone_cancel, git_pull, git_commit, git_push, git_discard,
         ])
-        .run(tauri::generate_context!())
-        .expect("Leaf 실행 중 오류");
+        .build(tauri::generate_context!())
+        .expect("Leaf 실행 중 오류")
+        .run(|_app, _event| {
+            // macOS: Dock 아이콘에 놓기, Finder "다음으로 열기", 더블클릭(연결된 경우). 앱이 꺼져 있었어도 시작 직후 온다.
+            #[cfg(target_os = "macos")]
+            if let tauri::RunEvent::Opened { urls } = _event {
+                let paths = urls.iter().filter_map(|u| u.to_file_path().ok()).collect();
+                _app.state::<open::OpenState>().push(_app, paths);
+            }
+        });
 }

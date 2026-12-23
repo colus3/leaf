@@ -7,6 +7,8 @@
 //! - `<origin>/vault/<상대경로>`  볼트 파일 (md·텍스트는 HTML 껍데기, `?raw`면 원본)
 //! - `<origin>/wikilink/<이름>`   이름으로 파일을 찾아 원본을 제공 (이미지 임베드 등)
 //!
+//! - `<origin>/loose/<이름>`     볼트 밖 단독 보기 파일 하나(open.rs가 기억한 것)와 그 폴더 안의 이미지·CSS·JS·글꼴만
+//!
 //! `<origin>`은 macOS에서 `leaf://localhost`, Windows에서 `http://leaf.localhost`다.
 //! iOS 구현과의 호환을 위해 `leaf://app/…`처럼 host가 계약 이름인 요청도 받아 준다.
 
@@ -51,12 +53,36 @@ pub fn handle<R: Runtime>(ctx: UriSchemeContext<'_, R>, req: Request<Vec<u8>>) -
         let raw = query.split('&').any(|q| q == "raw");
         return if raw { serve_raw(&file) } else { serve_document(app, &file, &origin) };
     }
+    if let Some(rest) = route.strip_prefix("/loose/") {
+        return serve_loose(app, rest, &origin);
+    }
     if let Some(rest) = route.strip_prefix("/wikilink/") {
         let Some(rel) = state.resolve_wikilink(rest) else { return not_found(route) };
         let Some(file) = state.abs_path(&rel) else { return not_found(route) };
         return serve_raw(&file);
     }
     not_found(route)
+}
+
+/// 볼트 밖 단독 보기. 기억한 파일 자체는 렌더링(md·텍스트 껍데기, HTML 브리지)하고,
+/// 같은 폴더 아래의 자원(이미지 등)만 원본으로 준다. 다른 파일은 404.
+fn serve_loose<R: Runtime>(app: &AppHandle<R>, rest: &str, origin: &str) -> Response<Vec<u8>> {
+    let Some(file) = app.state::<crate::open::OpenState>().loose() else { return not_found(rest) };
+    let name = file.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    if rest == name {
+        let ctx = ShellCtx { wikilink_base: format!("{origin}/loose/"), vault: false };
+        return match kind_of(&file) {
+            Kind::Markdown => shell(app, &file, origin, "markdown", None, &ctx),
+            Kind::Code(lang) => shell(app, &file, origin, "code", lang, &ctx),
+            Kind::Html => serve_html(&file, origin),
+            Kind::Inline => serve_raw(&file),
+            Kind::External => not_found(rest),
+        };
+    }
+    match crate::open::loose_asset_path(&file, rest) {
+        Some(asset) if crate::open::is_loose_asset(&asset) && asset.is_file() => serve_raw(&asset),
+        _ => not_found(rest),
+    }
 }
 
 fn web_root<R: Runtime>(app: &AppHandle<R>) -> Option<PathBuf> {
@@ -69,8 +95,8 @@ fn web_root<R: Runtime>(app: &AppHandle<R>) -> Option<PathBuf> {
 
 fn serve_app<R: Runtime>(app: &AppHandle<R>, rest: &str) -> Response<Vec<u8>> {
     let Some(root) = web_root(app) else { return not_found(rest) };
-    let Ok(root) = root.canonicalize() else { return not_found(rest) };
-    let Ok(file) = root.join(rest).canonicalize() else { return not_found(rest) };
+    let Ok(root) = dunce::canonicalize(&root) else { return not_found(rest) };
+    let Ok(file) = dunce::canonicalize(root.join(rest)) else { return not_found(rest) };
     if !file.starts_with(&root) {
         return not_found(rest);
     }
@@ -133,21 +159,39 @@ fn looks_like_text(file: &Path) -> bool {
 /// md·텍스트는 렌더링 껍데기로 감싸고, HTML은 브리지만 주입해서, 나머지는 그대로 보낸다.
 fn serve_document<R: Runtime>(app: &AppHandle<R>, file: &Path, origin: &str) -> Response<Vec<u8>> {
     match kind_of(file) {
-        Kind::Markdown => shell(app, file, origin, "markdown", None),
-        Kind::Code(lang) => shell(app, file, origin, "code", lang),
-        Kind::Html => match std::fs::read(file) {
-            Ok(bytes) => {
-                let html = String::from_utf8_lossy(&bytes).into_owned();
-                ok(inject_bridge(&html, origin).into_bytes(), "text/html; charset=utf-8")
-            }
-            Err(_) => not_found(&file.to_string_lossy()),
-        },
+        Kind::Markdown => shell(app, file, origin, "markdown", None, &ShellCtx::vault(origin)),
+        Kind::Code(lang) => shell(app, file, origin, "code", lang, &ShellCtx::vault(origin)),
+        Kind::Html => serve_html(file, origin),
         // External 은 UI가 기본 앱으로 열고 iframe에 싣지 않는다. 직접 요청되면 원본을 준다.
         Kind::Inline | Kind::External => serve_raw(file),
     }
 }
 
-fn shell<R: Runtime>(app: &AppHandle<R>, file: &Path, origin: &str, mode: &str, language: Option<String>) -> Response<Vec<u8>> {
+fn serve_html(file: &Path, origin: &str) -> Response<Vec<u8>> {
+    match std::fs::read(file) {
+        Ok(bytes) => {
+            let html = String::from_utf8_lossy(&bytes).into_owned();
+            ok(inject_bridge(&html, origin).into_bytes(), "text/html; charset=utf-8")
+        }
+        Err(_) => not_found(&file.to_string_lossy()),
+    }
+}
+
+/// 껍데기가 볼트 문서인가, 볼트 밖 단독 보기인가
+struct ShellCtx {
+    /// 위키링크·임베드 URL 접두어. 단독 보기는 그 파일 폴더 기준(`/loose/`)으로 찾는다.
+    wikilink_base: String,
+    /// 볼트의 파일 목록·별칭을 넣는가 (없는 위키링크 표시). 단독 보기는 넣지 않는다.
+    vault: bool,
+}
+
+impl ShellCtx {
+    fn vault(origin: &str) -> Self {
+        ShellCtx { wikilink_base: format!("{origin}/wikilink/"), vault: true }
+    }
+}
+
+fn shell<R: Runtime>(app: &AppHandle<R>, file: &Path, origin: &str, mode: &str, language: Option<String>, ctx: &ShellCtx) -> Response<Vec<u8>> {
     let Ok(bytes) = std::fs::read(file) else { return not_found(&file.to_string_lossy()) };
     let source = String::from_utf8_lossy(&bytes).into_owned();
     let leaf = serde_json::json!({
@@ -156,11 +200,11 @@ fn shell<R: Runtime>(app: &AppHandle<R>, file: &Path, origin: &str, mode: &str, 
         "language": language,
         // 경로 prefix 라우팅에 맞춘 URL 접두어 (leaf.js가 읽는다)
         "appBase": format!("{origin}/app/"),
-        "wikilinkBase": format!("{origin}/wikilink/"),
+        "wikilinkBase": ctx.wikilink_base,
         // 볼트 파일 목록: 렌더러가 없는 위키링크에 a.wikilink.missing을 붙인다.
         // frontmatter aliases(볼트 전체 합집합): 별칭으로 걸린 위키링크도 "없는 링크"로 보지 않게 한다.
-        "aliases": app.state::<VaultState>().lock().as_ref().map(|v| v.aliases().into_iter().map(|(a, _)| a).collect::<Vec<_>>()),
-        "pages": app.state::<VaultState>().lock().as_ref().map(|v| v.files().iter().map(|f| f.path.clone()).collect::<Vec<_>>()),
+        "aliases": app.state::<VaultState>().lock().as_ref().filter(|_| ctx.vault).map(|v| v.aliases().into_iter().map(|(a, _)| a).collect::<Vec<_>>()),
+        "pages": app.state::<VaultState>().lock().as_ref().filter(|_| ctx.vault).map(|v| v.files().iter().map(|f| f.path.clone()).collect::<Vec<_>>()),
     });
     // 문서 안의 </script>가 태그를 닫지 못하게 "<"를 이스케이프한다.
     let json = leaf.to_string().replace('<', "\\u003c");

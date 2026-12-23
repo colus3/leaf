@@ -20,6 +20,11 @@
     "targets": "all",
     "icon": ["icons/32x32.png", "icons/128x128.png", "icons/128x128@2x.png", "icons/icon.icns", "icons/icon.ico"],
     "resources": { "../../shared/renderer/web": "web" },
-    "macOS": { "minimumSystemVersion": "11.0", "signingIdentity": "-" }
+    "macOS": { "minimumSystemVersion": "11.0", "signingIdentity": "-" },
+    "fileAssociations": [
+      { "ext": ["md", "markdown"], "name": "Markdown", "description": "Markdown 문서", "role": "Viewer", "rank": "Alternate" },
+      { "ext": ["html", "htm"], "name": "HTML", "description": "HTML 문서", "role": "Viewer", "rank": "Alternate", "mimeType": "text/html", "contentTypes": ["public.html"] },
+      { "ext": [], "name": "Folder", "role": "Viewer", "rank": "Alternate", "contentTypes": ["public.folder"] }
+    ]
   }
 }

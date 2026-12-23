@@ -35,6 +35,8 @@ impl WatchState {
         }
         *self.0.lock().unwrap() = Some(watcher); // 이전 watcher가 drop되면 채널이 닫혀 스레드가 끝난다
 
+        // 이벤트 경로는 실제 경로로 올 수 있다 (macOS /tmp → /private/tmp, 심볼릭 링크). 두 루트 모두와 비교한다.
+        let real_root = dunce::canonicalize(&root).unwrap_or_else(|_| root.clone());
         std::thread::spawn(move || {
             while let Ok(first) = rx.recv() {
                 // 짧은 시간 동안 모아서 한 번에 알린다 (저장·pull은 이벤트가 연달아 온다)
@@ -45,7 +47,7 @@ impl WatchState {
                 let mut paths = BTreeSet::new();
                 let mut git = false;
                 for p in events.iter().flat_map(|e| e.paths.iter()) {
-                    match rel(&root, p) {
+                    match rel(&root, p).or_else(|| rel(&real_root, p)) {
                         Some(r) if r == ".git" || r.starts_with(".git/") => git = true,
                         Some(r) if !r.split('/').any(|s| s.starts_with('.')) => {
                             paths.insert(r);
@@ -62,6 +64,6 @@ impl WatchState {
 }
 
 fn rel(root: &Path, p: &Path) -> Option<String> {
-    // macOS는 /private 접두어가 붙을 수 있어 canonical 루트와 비교한다.
+    // 볼트 상대 경로는 OS와 상관없이 "/" 로 잇는다 (core·프런트와 같은 기준)
     p.strip_prefix(root).ok().map(|r| r.to_string_lossy().replace('\\', "/"))
 }

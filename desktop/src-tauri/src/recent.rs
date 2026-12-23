@@ -49,7 +49,7 @@ fn now() -> i64 {
 /// 같은 폴더를 한 번만 담도록 경로를 맞춘다 (끝의 구분자 제거, 가능하면 실제 경로).
 fn normalize(path: &str) -> String {
     let p = Path::new(path);
-    std::fs::canonicalize(p)
+    dunce::canonicalize(p)
         .map(|c| c.to_string_lossy().into_owned())
         .unwrap_or_else(|_| path.trim_end_matches(['/', '\\']).to_string())
 }
@@ -108,6 +108,11 @@ impl RecentState {
     /// 마지막으로 연 볼트 (있는 폴더 중 가장 최근)
     pub fn last(&self) -> Option<String> {
         self.list.lock().unwrap_or_else(|e| e.into_inner()).iter().find(|e| Path::new(&e.path).is_dir()).map(|e| e.path.clone())
+    }
+
+    /// 목록의 볼트 경로 (최근 순)
+    pub fn paths(&self) -> Vec<String> {
+        self.list.lock().unwrap_or_else(|e| e.into_inner()).iter().map(|e| e.path.clone()).collect()
     }
 
     pub fn entries(&self, conns: &ConnState) -> Vec<VaultEntry> {
@@ -182,14 +187,16 @@ mod tests {
         r.touch(&format!("{}/", b.to_str().unwrap()), false);
         let list = r.list.lock().unwrap().clone();
         assert_eq!(list.len(), 2);
-        assert!(list[0].path.ends_with("/b"), "끝의 / 를 떼고 최근 것이 앞: {}", list[0].path);
+        // 끝의 구분자를 떼고 실제 경로로 (Windows `\\?\` 접두어 없이), 최근 것이 앞
+        assert_eq!(Path::new(&list[0].path), dunce::canonicalize(&b).unwrap(), "최근 것이 앞: {}", list[0].path);
+        assert!(!list[0].path.starts_with(r"\\?\"), "{}", list[0].path);
         assert_eq!(r.last().as_deref(), Some(list[0].path.as_str()));
         // 다시 열어도 cloned 는 유지
         r.touch(a.to_str().unwrap(), false);
         let again = RecentState::default();
         again.load(file);
         let l2 = again.list.lock().unwrap().clone();
-        assert!(l2[0].path.ends_with("/a") && l2[0].cloned);
+        assert!(Path::new(&l2[0].path).ends_with("a") && l2[0].cloned);
         again.remove(a.to_str().unwrap());
         assert_eq!(again.list.lock().unwrap().len(), 1);
         assert!(a.exists(), "목록에서 지워도 폴더는 그대로");
