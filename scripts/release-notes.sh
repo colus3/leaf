@@ -14,6 +14,8 @@ DMG="Leaf_${VERSION}_apple-silicon.dmg"
 MAC_CLI="leaf-${VERSION}-apple-silicon.tar.gz"
 LINUX_X64="leaf-${VERSION}-linux-x86_64.tar.gz"
 LINUX_ARM="leaf-${VERSION}-linux-aarch64.tar.gz"
+WIN_SETUP="Leaf_${VERSION}_windows-x64-setup.exe"
+WIN_CLI="leaf-${VERSION}-windows-x86_64.zip"
 
 echo "## Leaf ${VERSION}"
 echo
@@ -23,8 +25,11 @@ has "$DMG" && echo "| \`$DMG\` | macOS 데스크톱 앱 (macOS 11 이상, M1/M2/
 has "$MAC_CLI" && echo "| \`$MAC_CLI\` | macOS CLI \`leaf\` (\`leaf mcp\` 포함) |"
 has "$LINUX_X64" && echo "| \`$LINUX_X64\` | Linux CLI \`leaf\` (x86_64, glibc 2.35 이상) |"
 has "$LINUX_ARM" && echo "| \`$LINUX_ARM\` | Linux CLI \`leaf\` (ARM64, glibc 2.35 이상) |"
+has "$WIN_SETUP" && echo "| \`$WIN_SETUP\` | Windows 데스크톱 앱 설치 파일 (Windows 10·11, x64) |"
+has "$WIN_CLI" && echo "| \`$WIN_CLI\` | Windows CLI \`leaf.exe\` (x64) |"
 echo
-missing=("Intel Mac" "Windows")
+missing=("Intel Mac")
+has "$WIN_SETUP" || missing+=("Windows")
 has "$LINUX_ARM" || missing+=("Linux ARM64")
 echo "$(IFS=·; echo "${missing[*]}") 빌드는 아직 없습니다. Linux 는 CLI 만 있습니다."
 
@@ -40,6 +45,17 @@ if has "$DMG"; then
 4. 다시 실행해서 **열기**를 누릅니다. 이후로는 그냥 열립니다.
 
 터미널이 편하면: \`xattr -dr com.apple.quarantine /Applications/Leaf.app\`
+NOTES
+fi
+
+if has "$WIN_SETUP"; then
+  cat <<NOTES
+
+### 앱 설치 (Windows)
+이 빌드는 **코드 서명이 되어 있지 않습니다.** 설치 파일을 실행했을 때 "Windows의 PC 보호" 창이 뜨면
+**추가 정보 → 실행**을 누릅니다. 사용자 계정에 설치되며(관리자 권한 불필요), WebView2 가 없으면 설치 중에 받습니다.
+
+CLI(\`$WIN_CLI\`)는 압축을 풀어 \`leaf.exe\` 를 PATH 에 있는 폴더에 두면 됩니다. 업데이트는 \`leaf update\`.
 NOTES
 fi
 

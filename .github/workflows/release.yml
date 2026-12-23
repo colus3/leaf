@@ -1,6 +1,7 @@
 # Release: v* 태그를 push 하면 macOS(앱 + CLI)와 Linux(CLI)를 빌드해서 GitHub Release 하나로 만든다.
 #   - macos: 자체 호스트 러너에서 scripts/release-macos.sh (dmg, apple-silicon CLI)
 #   - linux: GitHub 호스트 러너에서 scripts/release-linux.sh (x86_64, aarch64 CLI). Linux GUI 는 만들지 않는다.
+#   - windows: windows.yml 을 불러 데스크톱 설치 파일(NSIS .exe)과 CLI zip 을 만든다.
 #   - release: 산출물을 모아 SHA256SUMS.txt 와 본문(scripts/release-notes.sh)을 만들고 Release 를 만든다.
 #
 # 수동 실행(workflow_dispatch):
@@ -138,12 +139,17 @@ jobs:
           path: out/*.tar.gz
           if-no-files-found: error
 
+  windows:
+    if: ${{ !inputs.linux_only }}
+    uses: ./.github/workflows/windows.yml
+
   release:
-    needs: [macos, linux]
+    needs: [macos, linux, windows]
     # macos 는 linux_only 면 건너뛴다(skipped). linux 는 aarch64 가 실패해도 x86_64 가 되면 success.
     if: >-
       ${{ !cancelled() && (inputs.tag != '' || github.event_name == 'push')
       && (needs.macos.result == 'success' || needs.macos.result == 'skipped')
+      && (needs.windows.result == 'success' || needs.windows.result == 'skipped')
       && needs.linux.result == 'success' }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
