@@ -1,0 +1,90 @@
+# Windows 빌드: 데스크톱 앱 설치 파일(NSIS .exe)과 CLI(leaf.exe zip).
+#   - 수동 실행(workflow_dispatch): 빌드·테스트만 하고 산출물(artifact)을 남긴다. Release 는 만들지 않는다.
+#       gh workflow run windows.yml
+#   - release.yml 이 workflow_call 로 불러서 Release 에 붙인다.
+#
+# git2 의 https 는 Windows 에서 WinHTTP 를 쓰므로 OpenSSL 이 필요 없다. libgit2 는 vendored 로 정적 포함.
+# 토큰은 Windows 자격 증명 관리자(keyring windows-native)에 저장한다.
+# WebView2 는 Windows 10/11 에 기본 설치돼 있고, 없으면 설치 파일이 내려받는다(Tauri 기본 downloadBootstrapper).
+name: windows
+
+on:
+  workflow_dispatch:
+  workflow_call:
+    inputs:
+      ref:
+        description: "빌드할 소스 ref (비우면 호출한 커밋)"
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
+    env:
+      OUT_DIR: ${{ github.workspace }}/out
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref || '' }}
+
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: windows-x86_64
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: desktop/package-lock.json
+
+      - name: 버전
+        run: |
+          VERSION="$(sed -n '/^\[workspace.package\]/,/^\[/{s/^version *= *"\(.*\)"/\1/p;}' Cargo.toml | head -1)"
+          APP_VERSION="$(node -p 'require("./desktop/src-tauri/tauri.conf.json").version')"
+          [[ "$VERSION" == "$APP_VERSION" ]] || { echo "버전 불일치: Cargo=$VERSION tauri=$APP_VERSION" >&2; exit 1; }
+          echo "VERSION=$VERSION" >> "$GITHUB_ENV"
+          echo "leaf $VERSION"
+
+      # 경로 구분자(\) 같은 Windows 차이를 잡기 위해 테스트도 돌린다.
+      - name: 테스트
+        run: cargo test --locked -p leaf-core -p leaf-cli -p leaf-desktop
+
+      - name: CLI 빌드·smoke test
+        run: |
+          cargo build --release --locked -p leaf-cli
+          BIN=target/release/leaf.exe
+          export LEAF_CONFIG_DIR="$RUNNER_TEMP/leaf-config"
+          "$BIN" --version
+          "$BIN" -C shared/samples/llm-wiki ls | grep -q 'index.md'
+          "$BIN" -C shared/samples/llm-wiki read index > /dev/null
+          "$BIN" -C shared/samples/llm-wiki search wiki > /dev/null
+          mkdir -p "$OUT_DIR/stage/leaf-$VERSION-windows-x86_64"
+          cp "$BIN" "$OUT_DIR/stage/leaf-$VERSION-windows-x86_64/"
+          [[ -f cli/README.md ]] && cp cli/README.md "$OUT_DIR/stage/leaf-$VERSION-windows-x86_64/README.md" || true
+          ( cd "$OUT_DIR/stage" && 7z a -tzip "$OUT_DIR/leaf-$VERSION-windows-x86_64.zip" "leaf-$VERSION-windows-x86_64" > /dev/null )
+
+      - name: 데스크톱 앱 빌드 (NSIS)
+        working-directory: desktop
+        run: |
+          npm ci
+          npx tauri build --bundles nsis
+          EXE="$(ls ../target/release/bundle/nsis/*.exe | head -1)"
+          [[ -f "$EXE" ]] || { echo "설치 파일이 없다" >&2; exit 1; }
+          cp "$EXE" "$OUT_DIR/Leaf_${VERSION}_windows-x64-setup.exe"
+          ls -la "$OUT_DIR"
+
+      - name: 산출물 보관
+        uses: actions/upload-artifact@v4
+        with:
+          name: leaf-windows-x86_64
+          path: |
+            out/*.exe
+            out/*.zip
+          if-no-files-found: error
