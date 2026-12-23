@@ -282,6 +282,12 @@ fn repo_list(args: &[String]) -> R<()> {
     Ok(())
 }
 
+/// `C:` 로 시작하는 Windows 드라이브 경로
+fn is_drive_path(s: &str) -> bool {
+    let b = s.as_bytes();
+    b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':' && (b.len() == 2 || b[2] == b'/' || b[2] == b'\\')
+}
+
 fn same_repo(a: &str, b: &str) -> bool {
     let n = |u: &str| leaf_core::git::normalize_remote_url(u).trim_end_matches(".git").to_lowercase();
     n(a) == n(b)
@@ -291,7 +297,8 @@ fn repo_add(args: &[String]) -> R<()> {
     let o = Opts::parse(args)?;
     let target = o.positional.first().ok_or("사용법: leaf repo add <owner/name|URL> [경로] [--connection id]")?;
     let mut st = Store::load()?;
-    let is_url = target.starts_with('/') || target.starts_with('.') || target.contains("://") || target.contains('@') || target.split('/').next().map(|s| s.contains('.')).unwrap_or(false);
+    // 로컬 경로(Windows `C:\\repo`, `C:/repo`, `\\\\server\\share` 포함)도 주소로 본다
+    let is_url = target.starts_with('/') || target.starts_with('.') || target.contains('\\') || is_drive_path(target) || target.contains("://") || target.contains('@') || target.split('/').next().map(|s| s.contains('.')).unwrap_or(false);
 
     let conn: Option<Connection> = if let Some(k) = o.value("--connection") {
         Some(st.lookup(k)?.clone())
@@ -317,7 +324,7 @@ fn repo_add(args: &[String]) -> R<()> {
         Some(c) => auth::clone_url(c, target),
         None => leaf_core::git::normalize_remote_url(target),
     };
-    let name = url.trim_end_matches('/').rsplit('/').next().unwrap_or("repo").trim_end_matches(".git").to_string();
+    let name = url.trim_end_matches(['/', '\\']).rsplit(['/', '\\']).next().unwrap_or("repo").trim_end_matches(".git").to_string();
     let dest = PathBuf::from(o.positional.get(1).cloned().unwrap_or(name));
     let cred = match &conn {
         Some(c) => Some(auth::credentials(c, &fresh_tokens(c)?)),
@@ -331,7 +338,7 @@ fn repo_add(args: &[String]) -> R<()> {
     if let Some(c) = &conn {
         leaf_core::git::set_repo_connection(&dest, Some(&c.id)).map_err(|e| e.to_string())?;
     }
-    let path = std::fs::canonicalize(&dest).unwrap_or(dest).to_string_lossy().to_string();
+    let path = crate::store::canonicalize(&dest).unwrap_or(dest).to_string_lossy().to_string();
     st.repos.retain(|r| r.path != path);
     st.repos.push(RepoEntry { path: path.clone(), url, connection: conn.as_ref().map(|c| c.id.clone()) });
     st.save()?;

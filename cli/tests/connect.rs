@@ -2,6 +2,12 @@
 use std::io::Write;
 use std::process::{Command, Stdio};
 
+/// 로컬 경로 → `file://` URL. Windows 는 `file:///C:/...` (구분자 `/`)여야 libgit2 가 받는다.
+fn file_url(p: &std::path::Path) -> String {
+    let s = p.display().to_string().replace('\\', "/");
+    if s.starts_with('/') { format!("file://{s}") } else { format!("file:///{s}") }
+}
+
 fn leaf(cfg: &std::path::Path, cwd: &std::path::Path, args: &[&str], stdin: &str) -> (bool, String) {
     let mut child = Command::new(env!("CARGO_BIN_EXE_leaf"))
         .args(args)
@@ -62,7 +68,7 @@ fn 연결_없이_로컬_저장소_등록과_pull() {
     let cfg = tmp.path().join("cfg");
     // 원격 역할의 bare 저장소 (커밋 없음)
     git(tmp.path(), &["init", "-q", "--bare", "src.git"]);
-    let url = format!("file://{}", tmp.path().join("src.git").display());
+    let url = file_url(&tmp.path().join("src.git"));
     let (ok, out) = leaf(&cfg, tmp.path(), &["repo", "add", &url, "mine"], "");
     assert!(ok, "{out}");
     assert!(tmp.path().join("mine/.git").exists());
@@ -80,7 +86,7 @@ fn 빈_원격에_첫_push_와_거절_안내() {
     let tmp = tempfile::tempdir().unwrap();
     let cfg = tmp.path().join("cfg");
     git(tmp.path(), &["init", "-q", "--bare", "src.git"]);
-    let url = format!("file://{}", tmp.path().join("src.git").display());
+    let url = file_url(&tmp.path().join("src.git"));
     let (ok, out) = leaf(&cfg, tmp.path(), &["repo", "add", &url, "a"], "");
     assert!(ok, "{out}");
     let a = tmp.path().join("a");

@@ -131,7 +131,8 @@ GitHub Release(colus3/leaf)에서 이 OS·아키텍처의 파일을 받아 SHA-2
   --check            확인만 한다
   --version <태그>   그 버전으로 바꾼다 (예: v0.3.0, 예전 버전으로 되돌리기도 된다)
   --force            같은 버전이어도 다시 설치 (cargo 로 빌드한 바이너리도 덮어씀)
-/usr/local/bin 처럼 쓸 권한이 없는 곳에 설치했으면 sudo 로 실행한다.
+/usr/local/bin 처럼 쓸 권한이 없는 곳에 설치했으면 sudo 로 실행한다 (Windows 는 관리자 권한 터미널).
+Windows 는 실행 중인 leaf.exe 를 leaf.exe.old 로 비키고 바꾼다. .old 는 다음 실행 때 지운다.
 다른 명령을 쓸 때 하루 한 번 새 버전을 확인해 알려 준다. 끄려면 LEAF_NO_UPDATE_CHECK=1.";
 
 pub const COMPLETIONS: &str = "사용법: leaf completions <bash|zsh>

@@ -3,6 +3,12 @@
 
 use leaf_core::{git, ErrorKind};
 
+/// 로컬 경로 → `file://` URL. Windows 는 `file:///C:/...` (구분자 `/`)여야 libgit2 가 받는다.
+fn file_url(p: &std::path::Path) -> String {
+    let s = p.display().to_string().replace('\\', "/");
+    if s.starts_with('/') { format!("file://{s}") } else { format!("file:///{s}") }
+}
+
 #[test]
 fn 전역_insteadof가_무시된다() {
     let tmp = tempfile::tempdir().unwrap();
@@ -14,7 +20,7 @@ fn 전역_insteadof가_무시된다() {
     // HOME/.gitconfig 가 존재하지 않는 호스트를 로컬 저장소로 바꿔치기한다 (사용자 설정의 토큰 삽입과 같은 경로)
     std::fs::write(
         tmp.path().join(".gitconfig"),
-        format!("[url \"{}/\"]\n\tinsteadOf = https://nonexistent.invalid/\n", tmp.path().display()),
+        format!("[url \"{}/\"]\n\tinsteadOf = https://nonexistent.invalid/\n", file_url(tmp.path())),
     )
     .unwrap();
     let e = git::clone("https://nonexistent.invalid/origin.git", tmp.path().join("c"), None).unwrap_err();

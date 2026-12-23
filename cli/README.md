@@ -15,6 +15,9 @@ leaf update            # 최신 Release 로 바꾸기 (--check: 확인만, --ver
   tar 안의 `leaf` 꺼내기 → 실행 파일 형식(ELF/Mach-O) 확인 → 실행 중인 바이너리와 **같은 폴더**의 임시 파일(0755)에 쓰고
   `--version` 으로 한 번 실행해 본 뒤 `rename`(원자적 교체). 폴더에 쓸 권한이 없으면 받기 전에 `sudo <경로> update` 를 안내한다.
   cargo 로 빌드한 바이너리(`target/`, `~/.cargo/bin`)는 `--force` 없이는 덮어쓰지 않는다.
+  Windows(x86_64): `leaf-<ver>-windows-x86_64.zip` 안의 `leaf.exe`(PE 형식 확인)를 꺼낸다(zip 은 외부 크레이트 없이 central directory 로 읽음).
+  실행 중인 exe 는 덮어쓸 수 없으므로 `leaf.exe` → `leaf.exe.old` 로 이름을 바꾸고 새 파일을 `leaf.exe` 로 둔다(실패하면 되돌림).
+  `.old` 는 다음 실행 때 지운다. 권한이 없으면 관리자 권한 터미널에서 다시 실행하라고 안내한다.
 - 새 버전 알림: 다른 명령이 성공한 뒤 **하루 한 번** 1.5초 제한으로 최신 태그를 확인해 `<설정 폴더>/update-check.json` 에 둔다
   (실패해도 시각을 기록해 하루 동안 다시 묻지 않는다). 새 버전이 있으면 stderr 에 한 줄. stdout·stderr 가 모두 터미널일 때만 하고,
   `mcp`·`update`·`completions`·도움말에서는 하지 않는다. 끄기: `LEAF_NO_UPDATE_CHECK=1`.

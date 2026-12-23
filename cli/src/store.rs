@@ -46,6 +46,46 @@ pub fn config_dir() -> PathBuf {
     home.join(".config").join("leaf")
 }
 
+/// `std::fs::canonicalize` 와 같지만 Windows 에서 `\\?\C:\...` 대신 보통 경로 `C:\...` 를 돌려준다
+/// (사용자에게 보여 주거나 설정에 저장하는 경로용. `dunce` 와 같은 규칙을 외부 크레이트 없이).
+/// `\\?\` 를 떼면 의미가 달라지는 경로(260자 초과, 예약 이름, 끝의 점·공백 등)는 그대로 둔다.
+pub fn canonicalize(p: &Path) -> std::io::Result<PathBuf> {
+    let c = std::fs::canonicalize(p)?;
+    Ok(simplify_verbatim(c))
+}
+
+fn simplify_verbatim(p: PathBuf) -> PathBuf {
+    if cfg!(windows) {
+        if let Some(plain) = strip_verbatim(&p.to_string_lossy()) {
+            return PathBuf::from(plain);
+        }
+    }
+    p
+}
+
+/// `\\?\C:\...` → `C:\...`, `\\?\UNC\서버\공유` → `\\서버\공유`. 떼면 안 되는 경로는 None.
+fn strip_verbatim(s: &str) -> Option<String> {
+    let rest = s.strip_prefix(r"\\?\")?;
+    let reserved = |seg: &str| {
+        let stem = seg.split('.').next().unwrap_or("").trim_end().to_ascii_uppercase();
+        matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$")
+            || (stem.len() == 4 && (stem.starts_with("COM") || stem.starts_with("LPT")) && stem.as_bytes()[3].is_ascii_digit())
+    };
+    // 첫 세그먼트(드라이브 `C:` 또는 UNC 앞의 빈 값)는 빼고 검사
+    let safe = |path: &str| {
+        path.len() < 260
+            && !path.contains('/')
+            && path.split('\\').skip(1).all(|seg| !seg.ends_with('.') && !seg.ends_with(' ') && !reserved(seg))
+    };
+    let b = rest.as_bytes();
+    if b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && b[2] == b'\\' {
+        return safe(rest).then(|| rest.to_string());
+    }
+    let unc = rest.strip_prefix(r"UNC\")?;
+    let plain = format!(r"\\{unc}");
+    safe(&plain[1..]).then_some(plain)
+}
+
 fn store_path() -> PathBuf {
     config_dir().join("connections.json")
 }
@@ -187,5 +227,24 @@ pub fn delete_token(id: &str) {
     let mut map = load_token_file();
     if map.remove(id).is_some() {
         let _ = save_token_file(&map);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::strip_verbatim as s;
+
+    #[test]
+    fn windows_verbatim_경로_떼기() {
+        assert_eq!(s(r"\\?\C:\Users\me\wiki").as_deref(), Some(r"C:\Users\me\wiki"));
+        assert_eq!(s(r"\\?\D:\").as_deref(), Some(r"D:\"));
+        assert_eq!(s(r"\\?\UNC\nas\share\wiki").as_deref(), Some(r"\\nas\share\wiki"));
+        assert_eq!(s(r"C:\Users\me"), None);
+        assert_eq!(s(r"\\?\C:\a\NUL.txt"), None);
+        assert_eq!(s(r"\\?\C:\a\com1"), None);
+        assert_eq!(s(r"\\?\C:\a\끝점."), None);
+        assert_eq!(s(&format!(r"\\?\C:\{}", "a".repeat(300))), None);
+        assert_eq!(s(r"\\?\Volume{{x}}\a"), None);
+        assert_eq!(s(r"\\?\C:\a\console\b").as_deref(), Some(r"C:\a\console\b"));
     }
 }

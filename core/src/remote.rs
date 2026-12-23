@@ -44,7 +44,8 @@ struct Parsed {
 
 fn parse(url: &str) -> Option<Parsed> {
     let url = url.trim();
-    if url.is_empty() || url.starts_with('/') || url.starts_with('.') || url.starts_with('~') || url.starts_with("file:") {
+    // 로컬 경로와 file:// 는 원격 호스트가 아니다. `\` 는 URL 에 쓰이지 않으므로 Windows 경로(`C:\repo`, `\\server\share`, `repo\x.git`)로 본다.
+    if url.is_empty() || url.starts_with('/') || url.starts_with('.') || url.starts_with('~') || url.starts_with("file:") || url.contains('\\') {
         return None;
     }
     let (ssh, rest) = if let Some((scheme, rest)) = url.split_once("://") {

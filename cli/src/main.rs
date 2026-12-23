@@ -13,6 +13,7 @@ use std::process::ExitCode;
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    update::cleanup_old();
     match run(args) {
         Ok(Some(cmd)) => {
             update::notice(&cmd);
@@ -449,6 +450,7 @@ fn commit(dir: &Path, args: &[String]) -> Result<(), String> {
 /// 사용자가 준 경로를 볼트 상대경로로. 현재 폴더 기준으로 있는(또는 지운 파일의 폴더가 있는) 경로면 그걸 쓰고,
 /// 아니면 볼트 기준 경로로 본다.
 fn vault_relative(root: &Path, p: &str) -> Result<String, String> {
+    // 비교 전용이라 std canonicalize 그대로 쓴다 (Windows 에서 양쪽 다 `\\?\` 형태라 strip_prefix 가 맞는다)
     let root = root.canonicalize().map_err(|e| format!("{}: {e}", root.display()))?;
     let given = PathBuf::from(p);
     let cand = std::env::current_dir().map(|c| c.join(&given)).unwrap_or_else(|_| given.clone());

@@ -1,11 +1,17 @@
 //! clone 진행 콜백, fetch, check_remote (로컬 bare 저장소로 네트워크 없이)
 use leaf_core::{git, CloneProgress, ErrorKind};
 
+/// 로컬 경로 → `file://` URL. Windows 는 `file:///C:/...` (구분자 `/`)여야 libgit2 가 받는다.
+fn file_url(p: &std::path::Path) -> String {
+    let s = p.display().to_string().replace('\\', "/");
+    if s.starts_with('/') { format!("file://{s}") } else { format!("file:///{s}") }
+}
+
 fn origin_with_commit() -> (tempfile::TempDir, String) {
     let tmp = tempfile::tempdir().unwrap();
     let origin = tmp.path().join("origin.git");
     git2::Repository::init_bare(&origin).unwrap().set_head("refs/heads/main").unwrap();
-    let url = format!("file://{}", origin.display());
+    let url = file_url(&origin);
     let a = tmp.path().join("a");
     git::clone(&url, &a, None).unwrap();
     for i in 0..20 {
@@ -53,10 +59,10 @@ fn fetch_와_check_remote() {
     // 빈 저장소
     let empty = tmp.path().join("empty.git");
     git2::Repository::init_bare(&empty).unwrap();
-    let r = git::check_remote(&format!("file://{}", empty.display()), None).unwrap();
+    let r = git::check_remote(&file_url(&empty), None).unwrap();
     assert!(r.empty && r.default_branch.is_none(), "{r:?}");
     // 없는 저장소
-    let missing = format!("file://{}", tmp.path().join("nope.git").display());
+    let missing = file_url(&tmp.path().join("nope.git"));
     assert!(git::check_remote(&missing, None).is_err());
     // 원격 주소를 없는 곳으로 바꾸면 fetch 실패
     git::set_remote_url(&a, &missing).unwrap();

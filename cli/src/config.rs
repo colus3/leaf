@@ -130,9 +130,10 @@ pub fn command(args: &[String]) -> Result<(), String> {
 
 fn absolute(p: &Path) -> Result<PathBuf, String> {
     // `~` 는 셸이 펼치지만 따옴표로 감싼 경우를 위해 한 번 더
-    let expanded = match p.to_str().and_then(|s| s.strip_prefix("~/")) {
-        Some(rest) => std::env::var_os("HOME").map(|h| PathBuf::from(h).join(rest)).unwrap_or_else(|| p.to_path_buf()),
-        None => p.to_path_buf(),
+    let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")).filter(|h| !h.is_empty());
+    let expanded = match (p.to_str().and_then(|s| s.strip_prefix("~/").or_else(|| s.strip_prefix("~\\"))), home) {
+        (Some(rest), Some(h)) => PathBuf::from(h).join(rest),
+        _ => p.to_path_buf(),
     };
-    expanded.canonicalize().map_err(|e| format!("{}: {e}", expanded.display()))
+    crate::store::canonicalize(&expanded).map_err(|e| format!("{}: {e}", expanded.display()))
 }

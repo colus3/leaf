@@ -2,8 +2,10 @@
 //!
 //! - Release 는 공개 저장소 `colus3/leaf` 의 GitHub Release 에서 받는다 (로그인 없음).
 //!   파일: `leaf-<ver>-linux-x86_64.tar.gz`, `leaf-<ver>-linux-aarch64.tar.gz`, `leaf-<ver>-apple-silicon.tar.gz`,
-//!   `SHA256SUMS.txt`. tar 안은 `leaf-<ver>-<플랫폼>/leaf` (scripts/release-*.sh).
+//!   `leaf-<ver>-windows-x86_64.zip`, `SHA256SUMS.txt`. 안은 `leaf-<ver>-<플랫폼>/leaf` (Windows 는 `leaf.exe`).
 //! - 교체: 실행 중인 바이너리와 같은 폴더에 임시 파일을 쓰고 실행해 본 뒤 rename 으로 바꾼다 (원자적).
+//!   Windows 는 실행 중인 exe 를 덮어쓸 수 없지만 이름은 바꿀 수 있으므로 `leaf.exe` → `leaf.exe.old` 로 비키고
+//!   새 파일을 `leaf.exe` 로 둔다. `.old` 는 다음 실행 때 지운다 (`cleanup_old`).
 //! - 알림: 다른 명령 뒤에 하루 한 번, 1.5초 안에 최신 버전을 확인하고 결과를 `<설정 폴더>/update-check.json` 에 둔다.
 //!   stdout·stderr 가 터미널일 때만, stderr 로만 쓴다. `LEAF_NO_UPDATE_CHECK=1` 이면 끈다.
 
@@ -128,9 +130,75 @@ pub fn asset_name(version: &str) -> Result<String, String> {
         ("linux", "x86_64") => "linux-x86_64",
         ("linux", "aarch64") => "linux-aarch64",
         ("macos", "aarch64") => "apple-silicon",
-        (os, arch) => return Err(format!("{os}/{arch} 용 Release 빌드가 없습니다 (Linux x86_64·aarch64, Apple Silicon Mac 만 있음)")),
+        ("windows", "x86_64") => return Ok(format!("leaf-{v}-windows-x86_64.zip")),
+        (os, arch) => {
+            return Err(format!("{os}/{arch} 용 Release 빌드가 없습니다 (Linux x86_64·aarch64, Apple Silicon Mac, Windows x86_64 만 있음)"))
+        }
     };
     Ok(format!("leaf-{v}-{plat}.tar.gz"))
+}
+
+/// 이 OS 의 실행 파일 이름
+const EXE_NAME: &str = if cfg!(windows) { "leaf.exe" } else { "leaf" };
+
+/// Release 파일(이름으로 형식 판단)에서 실행 파일을 꺼낸다
+pub fn extract_binary(asset_name: &str, data: &[u8]) -> Result<Vec<u8>, String> {
+    if asset_name.ends_with(".zip") {
+        extract_from_zip(data, EXE_NAME)
+    } else {
+        extract_leaf(data)
+    }
+}
+
+/// zip 에서 마지막 이름이 `file` 인 항목을 꺼낸다. 저장(0)·deflate(8)만, ZIP64·암호화는 지원하지 않는다
+/// (Release zip 은 7z 로 만든 일반 zip). 외부 크레이트 없이 central directory 를 읽는다. 무결성은 SHA-256 으로 이미 확인했다.
+pub fn extract_from_zip(zip: &[u8], file: &str) -> Result<Vec<u8>, String> {
+    let bad = || "zip 파일이 깨졌습니다".to_string();
+    let u16_at = |o: usize| zip.get(o..o + 2).map(|b| u16::from_le_bytes([b[0], b[1]]) as usize).ok_or_else(bad);
+    let u32_at = |o: usize| zip.get(o..o + 4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as usize).ok_or_else(bad);
+    // End of central directory: 끝에서 22 + 주석(최대 65535) 바이트 안
+    let min = zip.len().saturating_sub(22 + 65535);
+    let eocd = (min..=zip.len().saturating_sub(22)).rev().find(|&i| zip[i..].starts_with(b"PK\x05\x06")).ok_or_else(bad)?;
+    let count = u16_at(eocd + 10)?;
+    let mut p = u32_at(eocd + 16)?;
+    for _ in 0..count {
+        if !zip.get(p..).is_some_and(|r| r.starts_with(b"PK\x01\x02")) {
+            return Err(bad());
+        }
+        let (flags, method) = (u16_at(p + 8)?, u16_at(p + 10)?);
+        let (csize, usize_) = (u32_at(p + 20)?, u32_at(p + 24)?);
+        let (nlen, elen, clen) = (u16_at(p + 28)?, u16_at(p + 30)?, u16_at(p + 32)?);
+        let local = u32_at(p + 42)?;
+        let name = String::from_utf8_lossy(zip.get(p + 46..p + 46 + nlen).ok_or_else(bad)?).to_string();
+        p += 46 + nlen + elen + clen;
+        if name.ends_with('/') || name.rsplit(['/', '\\']).next() != Some(file) {
+            continue;
+        }
+        if flags & 1 != 0 {
+            return Err("암호화된 zip 은 지원하지 않습니다".into());
+        }
+        if csize == 0xFFFF_FFFF || usize_ == 0xFFFF_FFFF {
+            return Err("ZIP64 는 지원하지 않습니다".into());
+        }
+        if !zip.get(local..).is_some_and(|r| r.starts_with(b"PK\x03\x04")) {
+            return Err(bad());
+        }
+        let start = local + 30 + u16_at(local + 26)? + u16_at(local + 28)?;
+        let raw = zip.get(start..start + csize).ok_or_else(bad)?;
+        return match method {
+            0 => Ok(raw.to_vec()),
+            8 => {
+                let mut out = Vec::with_capacity(usize_);
+                flate2::read::DeflateDecoder::new(raw).take(usize_ as u64).read_to_end(&mut out).map_err(|e| format!("압축 해제 실패: {e}"))?;
+                if out.len() != usize_ {
+                    return Err(bad());
+                }
+                Ok(out)
+            }
+            m => Err(format!("지원하지 않는 zip 압축 방식: {m}")),
+        };
+    }
+    Err(format!("받은 파일 안에 {file} 이 없습니다"))
 }
 
 /// `sha256sum` 형식(`<hex>  <이름>` 또는 `<hex> *<이름>`)에서 이름의 해시
@@ -165,10 +233,12 @@ pub fn extract_leaf(targz: &[u8]) -> Result<Vec<u8>, String> {
     Err("받은 파일 안에 leaf 실행 파일이 없습니다".into())
 }
 
-/// 이 OS 의 실행 파일 형식인가 (Linux ELF, macOS Mach-O 64 / universal)
+/// 이 OS 의 실행 파일 형식인가 (Linux ELF, macOS Mach-O 64 / universal, Windows PE)
 pub fn looks_executable(data: &[u8]) -> bool {
     let m = data.get(..4).unwrap_or(&[]);
-    if cfg!(target_os = "macos") {
+    if cfg!(windows) {
+        m.starts_with(b"MZ")
+    } else if cfg!(target_os = "macos") {
         matches!(m, [0xcf, 0xfa, 0xed, 0xfe] | [0xca, 0xfe, 0xba, 0xbe])
     } else {
         m == b"\x7fELF"
@@ -186,9 +256,13 @@ impl ReplaceError {
     fn message(&self) -> String {
         match self {
             ReplaceError::NoPermission(dir) => {
-                let exe = std::env::current_exe().ok().and_then(|p| p.canonicalize().ok());
+                let exe = std::env::current_exe().ok().and_then(|p| crate::store::canonicalize(&p).ok());
                 let cmd = exe.map(|p| p.display().to_string()).unwrap_or_else(|| "leaf".into());
-                format!("{} 에 쓸 권한이 없습니다. 관리자 권한으로 다시 실행하세요:\n  sudo {cmd} update", dir.display())
+                if cfg!(windows) {
+                    format!("{} 에 쓸 권한이 없습니다. 관리자 권한으로 연 터미널에서 다시 실행하세요:\n  \"{cmd}\" update", dir.display())
+                } else {
+                    format!("{} 에 쓸 권한이 없습니다. 관리자 권한으로 다시 실행하세요:\n  sudo {cmd} update", dir.display())
+                }
             }
             ReplaceError::Other(m) => m.clone(),
         }
@@ -197,7 +271,56 @@ impl ReplaceError {
 
 fn temp_path(target: &Path) -> Result<PathBuf, ReplaceError> {
     let dir = target.parent().ok_or_else(|| ReplaceError::Other(format!("폴더를 알 수 없음: {}", target.display())))?;
-    Ok(dir.join(format!(".leaf-update-{}", std::process::id())))
+    // Windows 는 확장자가 .exe 여야 실행해 볼 수 있다
+    let ext = if cfg!(windows) { ".exe" } else { "" };
+    Ok(dir.join(format!(".leaf-update-{}{ext}", std::process::id())))
+}
+
+/// Windows 에서 비켜 둔 예전 실행 파일 이름 (`leaf.exe.old`)
+fn old_path(target: &Path) -> PathBuf {
+    let mut s = target.as_os_str().to_os_string();
+    s.push(".old");
+    PathBuf::from(s)
+}
+
+/// target 자리에 tmp 를 둔다. Unix 는 rename 한 번(원자적).
+/// Windows 는 실행 중인 exe 를 덮어쓸 수 없어 target 을 `.old` 로 비킨 뒤 rename 하고, 실패하면 되돌린다.
+fn swap_into_place(tmp: &Path, target: &Path) -> std::io::Result<()> {
+    if !cfg!(windows) {
+        return std::fs::rename(tmp, target);
+    }
+    let mut old = old_path(target);
+    if old.exists() && std::fs::remove_file(&old).is_err() {
+        // 예전 .old 가 아직 실행 중이면 지울 수 없다 → 다른 이름으로
+        old = PathBuf::from(format!("{}-{}", old.display(), std::process::id()));
+    }
+    let moved = match std::fs::rename(target, &old) {
+        Ok(()) => true,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+        Err(e) => return Err(e),
+    };
+    std::fs::rename(tmp, target).inspect_err(|_| {
+        if moved {
+            let _ = std::fs::rename(&old, target);
+        }
+    })
+}
+
+/// Windows: 지난 업데이트가 남긴 `leaf.exe.old*` 를 지운다 (실행 중이면 지워지지 않으므로 다음에 다시). 그 밖 OS 는 아무것도 안 한다.
+pub fn cleanup_old() {
+    if !cfg!(windows) {
+        return;
+    }
+    let Some(exe) = std::env::current_exe().ok() else { return };
+    let (Some(dir), Some(name)) = (exe.parent(), exe.file_name().and_then(|n| n.to_str())) else { return };
+    let prefix = format!("{name}.old");
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        for e in entries.flatten() {
+            if e.file_name().to_str().is_some_and(|n| n.starts_with(&prefix)) {
+                let _ = std::fs::remove_file(e.path());
+            }
+        }
+    }
 }
 
 /// 같은 폴더에 임시 파일을 만들 수 있는지 (받기 전에 권한부터 확인)
@@ -252,7 +375,7 @@ pub fn replace_binary(target: &Path, data: &[u8], verify: bool) -> Result<(), Re
                 return Err(ReplaceError::Other(format!("받은 바이너리가 이 컴퓨터에서 실행되지 않습니다 ({})", out.status)));
             }
         }
-        std::fs::rename(&tmp, target).map_err(|e| match e.kind() {
+        swap_into_place(&tmp, target).map_err(|e| match e.kind() {
             std::io::ErrorKind::PermissionDenied => ReplaceError::NoPermission(tmp.parent().unwrap().to_path_buf()),
             _ => ReplaceError::Other(format!("{} 교체 실패: {e}", target.display())),
         })
@@ -305,8 +428,8 @@ pub fn command(args: &[String]) -> Result<(), String> {
         return Ok(());
     }
 
-    let exe = std::env::current_exe().and_then(|p| p.canonicalize()).map_err(|e| format!("실행 파일 위치를 알 수 없음: {e}"))?;
-    let exe_s = exe.to_string_lossy();
+    let exe = std::env::current_exe().and_then(|p| crate::store::canonicalize(&p)).map_err(|e| format!("실행 파일 위치를 알 수 없음: {e}"))?;
+    let exe_s = exe.to_string_lossy().replace('\\', "/");
     if !force && (exe_s.contains("/target/debug/") || exe_s.contains("/target/release/") || exe_s.contains("/.cargo/bin/")) {
         return Err(format!("{} 는 cargo 로 빌드·설치한 바이너리입니다. 소스에서 다시 빌드하거나 --force 로 덮어쓰세요", exe.display()));
     }
@@ -325,7 +448,7 @@ pub fn command(args: &[String]) -> Result<(), String> {
     if actual != expected {
         return Err(format!("SHA-256 이 맞지 않습니다. 설치하지 않았습니다.\n  기대: {expected}\n  실제: {actual}"));
     }
-    let bin = extract_leaf(&data)?;
+    let bin = extract_binary(&name, &data)?;
     if !looks_executable(&bin) {
         return Err("받은 leaf 가 이 OS 의 실행 파일 형식이 아닙니다".into());
     }
@@ -437,6 +560,92 @@ mod tests {
         assert_eq!(extract_leaf(&t).unwrap(), b"BIN");
         let t = targz(&[("x/README.txt", b"readme")]);
         assert!(extract_leaf(&t).is_err());
+    }
+
+    /// 테스트용 zip 쓰기 (method 0 저장, 8 deflate)
+    fn zip(entries: &[(&str, &[u8], u16)]) -> Vec<u8> {
+        use std::io::Write as _;
+        let (mut out, mut cd) = (Vec::new(), Vec::new());
+        for (name, data, method) in entries {
+            let body = if *method == 8 {
+                let mut e = flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::default());
+                e.write_all(data).unwrap();
+                e.finish().unwrap()
+            } else {
+                data.to_vec()
+            };
+            let off = out.len() as u32;
+            let common = |v: &mut Vec<u8>| {
+                v.extend_from_slice(&[20, 0, 0, 0]);
+                v.extend_from_slice(&method.to_le_bytes());
+                v.extend_from_slice(&[0; 8]); // 시각, CRC (읽는 쪽이 보지 않는다)
+                v.extend_from_slice(&(body.len() as u32).to_le_bytes());
+                v.extend_from_slice(&(data.len() as u32).to_le_bytes());
+                v.extend_from_slice(&(name.len() as u16).to_le_bytes());
+                v.extend_from_slice(&[0, 0]);
+            };
+            out.extend_from_slice(b"PK\x03\x04");
+            common(&mut out);
+            out.extend_from_slice(name.as_bytes());
+            out.extend_from_slice(&body);
+            cd.extend_from_slice(b"PK\x01\x02\x14\x00");
+            common(&mut cd);
+            cd.extend_from_slice(&[0; 10]); // 주석 길이, 디스크, 내부·외부 속성
+            cd.extend_from_slice(&off.to_le_bytes());
+            cd.extend_from_slice(name.as_bytes());
+        }
+        let cd_off = out.len() as u32;
+        out.extend_from_slice(&cd);
+        out.extend_from_slice(b"PK\x05\x06\0\0\0\0");
+        out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+        out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+        out.extend_from_slice(&(cd.len() as u32).to_le_bytes());
+        out.extend_from_slice(&cd_off.to_le_bytes());
+        out.extend_from_slice(&[0, 0]);
+        out
+    }
+
+    #[test]
+    fn zip_에서_leaf_exe_꺼내기() {
+        let big = b"MZ".iter().chain(b"leaf binary ".repeat(1000).iter()).copied().collect::<Vec<u8>>();
+        let z = zip(&[("leaf-1.0.0-windows-x86_64/", b"", 0), ("leaf-1.0.0-windows-x86_64/README.md", b"readme", 0), ("leaf-1.0.0-windows-x86_64/leaf.exe", &big, 8)]);
+        assert_eq!(extract_from_zip(&z, "leaf.exe").unwrap(), big);
+        let z = zip(&[("x\\leaf.exe", b"MZstored", 0)]);
+        assert_eq!(extract_from_zip(&z, "leaf.exe").unwrap(), b"MZstored");
+        assert!(extract_from_zip(&z, "nope.exe").unwrap_err().contains("nope.exe"));
+        assert!(extract_from_zip(b"not a zip", "leaf.exe").is_err());
+        assert!(extract_from_zip(&z[..z.len() - 5], "leaf.exe").is_err());
+        // 이름으로 형식을 고른다
+        assert_eq!(extract_binary("leaf-1.0.0-linux-x86_64.tar.gz", &targz(&[("d/leaf", b"BIN")])).unwrap(), b"BIN");
+    }
+
+    #[test]
+    fn 플랫폼별_파일_이름() {
+        let n = asset_name("v1.2.3");
+        match (std::env::consts::OS, std::env::consts::ARCH) {
+            ("windows", "x86_64") => assert_eq!(n.unwrap(), "leaf-1.2.3-windows-x86_64.zip"),
+            ("macos", "aarch64") => assert_eq!(n.unwrap(), "leaf-1.2.3-apple-silicon.tar.gz"),
+            ("linux", "x86_64") => assert_eq!(n.unwrap(), "leaf-1.2.3-linux-x86_64.tar.gz"),
+            _ => {}
+        }
+    }
+
+    #[test]
+    fn 교체_후_임시_파일_없음() {
+        // Windows 경로(.old 로 비키기)도 같은 결과여야 한다. 검증 실행 없이 내용만 본다.
+        let tmp = tempfile::tempdir().unwrap();
+        let target = tmp.path().join(EXE_NAME);
+        std::fs::write(&target, b"old").unwrap();
+        replace_binary(&target, b"new", false).unwrap();
+        assert_eq!(std::fs::read(&target).unwrap(), b"new");
+        let names: Vec<_> = std::fs::read_dir(tmp.path()).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+        let want_old = format!("{EXE_NAME}.old");
+        assert!(names.iter().all(|n| n == EXE_NAME || (cfg!(windows) && *n == want_old)), "{names:?}");
+        // 대상이 아직 없을 때도 된다
+        let fresh = tmp.path().join("sub");
+        std::fs::create_dir(&fresh).unwrap();
+        replace_binary(&fresh.join(EXE_NAME), b"x", false).unwrap();
+        assert_eq!(std::fs::read(fresh.join(EXE_NAME)).unwrap(), b"x");
     }
 
     #[cfg(unix)]

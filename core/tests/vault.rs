@@ -289,7 +289,7 @@ fn 원격_url_정규화() {
     assert_eq!(n("https://gitlab.com/group/repo"), "https://gitlab.com/group/repo");
     assert_eq!(n("gitlab.com/group/repo"), "gitlab.com/group/repo");
     // 그대로 두는 값
-    for u in ["/tmp/origin.git", "./origin.git", "file:///tmp/o.git", "C:\\repo", "", "https://github.com/owner", "not a url"] {
+    for u in ["/tmp/origin.git", "./origin.git", "file:///tmp/o.git", "file:///C:/o.git", "C:\\repo", "C:/repo/o.git", "\\\\server\\share\\o.git", "repos\\wiki.git", "", "https://github.com/owner", "not a url"] {
         assert_eq!(n(u), u.trim(), "{u}");
     }
 }
@@ -308,8 +308,10 @@ fn 호스팅_판별() {
     assert_eq!(g.kind, ProviderKind::Generic);
     assert_eq!((g.host.as_str(), g.owner.as_deref(), g.repo.as_deref()), ("gitlab.example.com", Some("a/b"), Some("c")));
     assert!(g.token_url.is_none());
-    let none = git::provider_for_url("/tmp/x.git");
-    assert!(none.host.is_empty() && none.owner.is_none());
+    for local in ["/tmp/x.git", "C:\\repos\\x.git", "C:/repos/x.git", "\\\\nas.local\\share\\x.git", "file:///C:/x.git"] {
+        let none = git::provider_for_url(local);
+        assert!(none.host.is_empty() && none.owner.is_none(), "{local}: {none:?}");
+    }
 }
 
 #[test]
