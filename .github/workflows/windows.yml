@@ -52,10 +52,6 @@ jobs:
           echo "VERSION=$VERSION" >> "$GITHUB_ENV"
           echo "leaf $VERSION"
 
-      # 경로 구분자(\) 같은 Windows 차이를 잡기 위해 테스트도 돌린다.
-      - name: 테스트
-        run: cargo test --locked --no-fail-fast -p leaf-core -p leaf-cli -p leaf-desktop
-
       - name: CLI 빌드·smoke test
         run: |
           cargo build --release --locked -p leaf-cli
@@ -80,7 +76,12 @@ jobs:
           cp "$EXE" "$OUT_DIR/Leaf_${VERSION}_windows-x64-setup.exe"
           ls -la "$OUT_DIR"
 
+      # 경로 구분자(\) 같은 Windows 차이를 잡기 위해 테스트도 돌린다. 빌드 뒤에 둬서 테스트가 실패해도 산출물은 남긴다.
+      - name: 테스트
+        run: cargo test --locked --no-fail-fast -p leaf-core -p leaf-cli -p leaf-desktop
+
       - name: 산출물 보관
+        if: ${{ !cancelled() }}
         uses: actions/upload-artifact@v4
         with:
           name: leaf-windows-x86_64
