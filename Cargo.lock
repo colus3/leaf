@@ -2207,7 +2207,7 @@ dependencies = [
 
 [[package]]
 name = "leaf-cli"
-version = "0.4.2"
+version = "0.5.0"
 dependencies = [
  "flate2",
  "git2",
@@ -2223,7 +2223,7 @@ dependencies = [
 
 [[package]]
 name = "leaf-core"
-version = "0.4.2"
+version = "0.5.0"
 dependencies = [
  "git2",
  "serde",
@@ -2235,7 +2235,7 @@ dependencies = [
 
 [[package]]
 name = "leaf-desktop"
-version = "0.4.2"
+version = "0.5.0"
 dependencies = [
  "dunce",
  "keyring",
