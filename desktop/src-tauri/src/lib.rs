@@ -275,11 +275,10 @@ async fn export_markdown(app: AppHandle, path: String, name: String) -> Res<Opti
     blocking(move || export::save_markdown(&app, &path, &name)).await
 }
 
-/// PDF 로 내보내기: 문서를 인쇄 창에 띄우고 시스템 인쇄 창을 연다.
-/// (Windows 는 동기 command 에서 창을 만들면 멈출 수 있어 async)
+/// PDF 로 저장: 저장 대화상자 → 보이지 않는 창에서 렌더 → 인쇄 대화상자 없이 PDF 파일로 쓴다 (export.rs).
 #[tauri::command]
-async fn export_print(app: AppHandle, path: String, loose: bool, name: String) -> Res<()> {
-    export::open_print_window(&app, &path, loose, &name)
+async fn export_pdf(app: AppHandle, path: String, loose: bool, name: String) -> Res<Option<String>> {
+    blocking(move || export::save_pdf(&app, &path, loose, &name)).await
 }
 
 // ---------------------------------------------------------------- git 서비스 연결 (connect.rs)
@@ -585,6 +584,7 @@ pub fn run() {
         .manage(ConnState::default())
         .manage(RecentState::default())
         .manage(CloneCancel::default())
+        .manage(export::PdfJobs::default())
         .manage(open::OpenState::default())
         .setup(|app| {
             // 연결 목록(비밀 아님)은 앱 설정 폴더에. 토큰은 키체인 (connect.rs).
@@ -608,7 +608,7 @@ pub fn run() {
         .register_uri_scheme_protocol("leaf", |ctx, req| scheme::handle(ctx, req))
         .invoke_handler(tauri::generate_handler![
             initial_vault, take_open_request, loose_follow, loose_close, open_vault, vault_list, vault_forget, last_vault, path_state, create_document, create_folder, suggest_document_name, suggest_folder_name, delete_file, move_preview, move_entry, vault_titles, refresh_vault, vault_tree, home_path, resolve_wikilink, resolve_relative_link, doc_title, read_text, write_text, external_info, open_external, reveal_file,
-            export_html, export_markdown, export_print,
+            export_html, export_markdown, export_pdf,
             search, backlinks, outgoing_links,
             git_sync, git_provider,
             conn_services, conn_list, conn_token, conn_device_start, conn_device_wait, conn_device_cancel, conn_remove, conn_repos, conn_for_vault, conn_set_vault, conn_for_url, conn_migrate_legacy,

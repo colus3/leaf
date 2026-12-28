@@ -871,7 +871,7 @@ async function goForward() {
 // - HTML: md 문서는 숨은 iframe에 저장된 파일을 띄워 렌더러 `LeafRender.exportHTML()` 결과(단일 HTML)를 받는다
 //         (앱과 문서는 출처가 달라 bridge.js와 postMessage로 주고받는다). html 파일은 원본을 그대로 복사한다.
 // - Markdown: core `write_markdown_export` (이미지는 `<이름>_files/` 폴더로).
-// - PDF: 문서를 인쇄 창에 띄우고 시스템 인쇄 창을 연다 (export.rs).
+// - PDF: 보이지 않는 창에서 렌더해 인쇄 대화상자 없이 PDF 파일로 바로 쓴다 (export.rs).
 // 언제나 **저장된 파일** 기준이다. 편집 중인 문서를 내보내면 먼저 저장한다.
 
 type ExportFormat = "html" | "markdown" | "pdf";
@@ -927,7 +927,7 @@ function fillExportMenu(box: HTMLElement, t: ExportTarget, close: () => void) {
   for (const f of exportFormats(t)) {
     const [icon, label] = items[f];
     const b = menuItem(icon, label, () => { close(); void exportDoc(t, f); });
-    const key = f === "html" ? (IS_WINDOWS ? "Ctrl+Shift+E" : "⌘⇧E") : f === "pdf" ? (IS_WINDOWS ? "Ctrl+P" : "⌘P") : "";
+    const key = f === "html" ? (IS_WINDOWS ? "Ctrl+Shift+E" : "⌘⇧E") : "";
     if (key) { const k = document.createElement("span"); k.className = "kbd"; k.textContent = key; b.append(k); }
     box.append(b);
   }
@@ -958,10 +958,8 @@ async function exportDoc(t: ExportTarget, f: ExportFormat) {
   exporting = true;
   try {
     if (f === "pdf") {
-      await invoke("export_print", { path: t.path, loose: t.loose, name: t.title });
-      toast(IS_WINDOWS
-        ? "인쇄 창에서 프린터를 \"Microsoft Print to PDF\"로 고르세요."
-        : "인쇄 창 왼쪽 아래 \"PDF\" ▸ \"PDF로 저장\"을 고르세요.");
+      const dest = await invoke<string | null>("export_pdf", { path: t.path, loose: t.loose, name: t.name });
+      if (dest) exported(dest);
       return;
     }
     if (f === "markdown") {
@@ -1349,7 +1347,6 @@ window.addEventListener("message", (ev) => {
   else if (data.key === "s" && state.editing) void saveEdit();
   else if (data.key === "\\" && state.editing) cycleEditView();
   else if (data.key === "export-html") exportShortcut("html");
-  else if (data.key === "p") exportShortcut("pdf");
 });
 
 // ---------------------------------------------------------------- 편집
@@ -3130,7 +3127,6 @@ window.addEventListener("keydown", (e) => {
   if (!mod) return;
   if (e.key === "k") { e.preventDefault(); el.search.focus(); el.search.select(); }
   else if (e.key.toLowerCase() === "e" && e.shiftKey && !e.altKey) { e.preventDefault(); exportShortcut("html"); }
-  else if (e.key.toLowerCase() === "p" && !e.shiftKey && !e.altKey) { e.preventDefault(); exportShortcut("pdf"); }
   else if (e.key.toLowerCase() === "n" && !e.shiftKey && !e.altKey) { e.preventDefault(); newDocShortcut(); }
   else if (e.key === "s" && state.editing) { e.preventDefault(); void saveEdit(); }
   else if (e.key === "\\" && state.editing && !e.shiftKey && !e.altKey) { e.preventDefault(); cycleEditView(); }

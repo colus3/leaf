@@ -44,12 +44,9 @@ pub fn handle<R: Runtime>(ctx: UriSchemeContext<'_, R>, req: Request<Vec<u8>>) -
     if route == "/__bridge.js" {
         return ok(BRIDGE_JS.as_bytes().to_vec(), "text/javascript; charset=utf-8");
     }
-    // PDF 내보내기 인쇄 창의 신호 (export.rs). 인쇄 창(label `print-…`)이 보낸 것만 처리한다.
+    // PDF로 저장: 숨은 창(label `pdf-…`)의 문서가 렌더를 마쳤다는 신호 (export.rs). 그 창이 보낸 것만 처리한다.
     if route == "/__print-ready" {
-        return ok(crate::export::print_ready(app, ctx.webview_label()).as_bytes().to_vec(), "text/plain; charset=utf-8");
-    }
-    if route == "/__print-done" {
-        crate::export::print_done(app, ctx.webview_label());
+        crate::export::print_ready(app, ctx.webview_label());
         return ok(Vec::new(), "text/plain; charset=utf-8");
     }
     if let Some(rest) = route.strip_prefix("/app/") {

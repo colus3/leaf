@@ -15,13 +15,13 @@
   }, true);
   // 앱 단축키: 문서에 포커스가 있으면 앱 창이 키를 받지 못하므로 넘긴다.
   // ⌘N/Ctrl+N = 새 문서, ⌘S = 저장(편집 중일 때만 앱이 처리), ⌘\ = 편집 보기 전환,
-  // ⌘⇧E = HTML로 내보내기, ⌘P = PDF로 내보내기(인쇄)
+  // ⌘⇧E = HTML로 저장
   document.addEventListener('keydown', function (e) {
     if (parent === window) return; // 인쇄 창(최상위)에서는 넘길 곳이 없다
     if (!(e.metaKey || e.ctrlKey) || e.altKey) return;
     var k = (e.key || '').toLowerCase();
     if (e.shiftKey) { if (k !== 'e') return; k = 'export-html'; }
-    else if (k !== 'n' && k !== 's' && k !== '\\' && k !== 'p') return;
+    else if (k !== 'n' && k !== 's' && k !== '\\') return;
     e.preventDefault();
     parent.postMessage({ leaf: 'key', key: k }, '*');
   }, true);
@@ -50,37 +50,24 @@
     });
   });
 
-  // ------------------------------------------------------------ PDF 내보내기 인쇄 창 (?print, 앱이 띄운 별도 창)
-  // 렌더가 끝나면 앱(/__print-ready)에 알린다. 응답이 "native"면 앱(macOS)이 시스템 인쇄 창을 열고,
-  // "js"면(Windows) 여기서 window.print() 를 부르고 끝나면(afterprint) /__print-done 으로 알려 창을 닫게 한다.
+  // ------------------------------------------------------------ PDF로 저장 (?print, 앱이 띄운 보이지 않는 창)
+  // 렌더가 끝나면(지연 렌더·Mermaid 밝은 테마: LeafRender.preparePrint) 앱에 /__print-ready 로 알린다.
+  // 그러면 앱(export.rs)이 인쇄 대화상자 없이 이 페이지를 PDF 파일로 쓴다. 여기서는 window.print() 를 부르지 않는다.
   if (parent === window && /[?&]print(&|$)/.test(location.search)) {
-    var origPrint = window.print.bind(window);
-    var asked = false;
+    var signaled = false;
     var signal = function () {
-      if (asked) return;
-      asked = true;
-      fetch(location.origin + '/__print-ready').then(function (res) { return res.text(); }).then(function (how) {
-        if (how !== 'js') return;
-        window.addEventListener('afterprint', function () { fetch(location.origin + '/__print-done'); }, { once: true });
-        origPrint();
-      });
+      if (signaled) return;
+      signaled = true;
+      fetch(location.origin + '/__print-ready').catch(function () {});
     };
-    // 렌더러의 print()(지연 렌더를 기다린 뒤 window.print())를 쓰되, 실제 인쇄는 위 신호로 바꾼다
-    window.print = signal;
     whenReady(function () {
       var r = window.LeafRender;
-      if (r && typeof r.print === 'function') {
-        Promise.resolve().then(function () { return r.print(); }).then(signal, signal);
-      } else setTimeout(signal, 500); // 옛 렌더러·HTML 문서: 그린 뒤 잠깐 기다린다
+      if (r && typeof r.preparePrint === 'function') {
+        Promise.resolve().then(function () { return r.preparePrint(); }).then(signal, signal);
+      } else setTimeout(signal, 500); // HTML 문서·옛 렌더러: 그린 뒤 잠깐 기다린다
     });
   }
 
-  // ------------------------------------------------------------ 편집 중 미리보기 (?preview)
-  // 앱(tauri://)과 문서(leaf://)는 출처가 달라 contentWindow 를 직접 부를 수 없다. 그래서 postMessage 로 주고받는다.
-  //   앱 → 문서: {leaf:'preview-update', source, line?}  다시 렌더 (스크롤 유지), line 이 있으면 그 줄로
-  //             {leaf:'preview-line', line}             원문 줄(0부터)로 스크롤
-  //   문서 → 앱: {leaf:'preview-ready'}                  렌더러가 준비됨 (앱이 지금 편집기 내용을 보낸다)
-  // 렌더러(leaf.js)에 LeafRender API 가 없으면(옛 버전) leaf.js 를 다시 실행하고 줄은 비율로 근사한다.
   var LEAF = window.LEAF;
   if (!LEAF || !LEAF.preview) return;
 

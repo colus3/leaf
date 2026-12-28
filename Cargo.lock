@@ -2244,6 +2244,7 @@ dependencies = [
  "mime_guess",
  "notify",
  "objc2",
+ "objc2-foundation",
  "percent-encoding",
  "serde",
  "serde_json",
@@ -2252,6 +2253,8 @@ dependencies = [
  "tauri-plugin-dialog",
  "tauri-plugin-opener",
  "tauri-plugin-single-instance",
+ "webview2-com",
+ "windows",
 ]
 
 [[package]]

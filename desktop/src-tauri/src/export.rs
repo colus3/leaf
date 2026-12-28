@@ -1,4 +1,4 @@
-//! 문서 하나 내보내기: HTML · Markdown · PDF(인쇄).
+//! 문서 하나를 다른 형식으로 저장: HTML · Markdown · PDF. (화면 용어는 "다른 형식으로 저장")
 //!
 //! 저장 위치는 **Rust 가 띄운 저장 대화상자의 결과만** 쓴다. JS 는 경로를 넘기지 않는다
 //! (JS 가 넘기는 것은 볼트 상대 경로와, HTML 의 경우 렌더러가 만든 문자열뿐).
@@ -6,9 +6,9 @@
 //! - HTML(md 문서): 렌더러 `LeafRender.exportHTML()` 결과(완결된 단일 HTML)를 받아 쓴다.
 //! - HTML(html 파일): 원본 파일을 그대로 복사한다.
 //! - Markdown: core `vault::write_markdown_export` (이미지는 `<이름>_files/` 로 함께 복사).
-//! - PDF: 문서를 별도 "인쇄" 창에 띄우고 시스템 인쇄 창을 연다 (macOS "PDF로 저장", Windows "Microsoft Print to PDF").
-//!   WKWebView 는 `window.print()` 를 처리하지 않아(wry UI delegate 에 printFrame 이 없음) 그 창에서
-//!   `Webview::print()`(NSPrintOperation)를 부른다. Windows(WebView2)는 그 창 안에서 `window.print()` 가 동작한다.
+//! - PDF: 문서를 보이지 않는 창에 띄우고, 렌더가 끝나면 인쇄 대화상자 없이 PDF 파일로 바로 쓴다 (페이지 나눔 포함).
+//!   macOS: WKWebView `printOperationWithPrintInfo:` + NSPrintInfo(jobDisposition = NSPrintSaveJob, A4).
+//!   Windows: WebView2 `ICoreWebView2_7::PrintToPdf`.
 
 use crate::vault::VaultState;
 use leaf_core::{ErrorKind, LeafError};
@@ -118,13 +118,43 @@ pub fn save_markdown(app: &AppHandle, path: &str, name: &str) -> Res<Option<Mark
     Ok(Some(MarkdownSaved { path: display(&dest), assets, assets_dir: (assets > 0).then(|| format!("{stem}_files")) }))
 }
 
-// ---------------------------------------------------------------- PDF (인쇄 창)
+// ---------------------------------------------------------------- PDF
 
-const PRINT_LABEL_PREFIX: &str = "print-";
+const PDF_LABEL_PREFIX: &str = "pdf-";
+/// 렌더가 끝나기를 기다리는 최대 시간 (Mermaid·이미지가 많은 문서)
+const PDF_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
 
-/// 문서를 인쇄 창에 띄운다. 창 안의 bridge.js(`?print`)가 렌더가 끝나면 `/__print-ready` 를 요청하고,
-/// 그때 `print_ready` 가 인쇄 창을 연다.
-pub fn open_print_window(app: &AppHandle, path: &str, loose: bool, name: &str) -> Res<()> {
+/// A4 (포인트, 1pt = 1/72in) 와 여백. 여백은 leaf.css `@media print` 의 `@page { margin: 16mm 15mm 18mm }` 와 맞춘다.
+#[cfg_attr(not(any(target_os = "macos", windows)), allow(dead_code))]
+mod page {
+    pub const MM: f64 = 72.0 / 25.4;
+    pub const WIDTH_MM: f64 = 210.0;
+    pub const HEIGHT_MM: f64 = 297.0;
+    pub const TOP_MM: f64 = 16.0;
+    pub const SIDE_MM: f64 = 15.0;
+    pub const BOTTOM_MM: f64 = 18.0;
+}
+
+/// 숨은 창 label → (저장 경로, 결과를 기다리는 쪽)
+#[derive(Default)]
+pub struct PdfJobs(std::sync::Mutex<std::collections::HashMap<String, PdfJob>>);
+type PdfJob = (PathBuf, std::sync::mpsc::Sender<Res<()>>);
+
+/// PDF 로 저장. 저장 대화상자에서 경로를 받고 파일을 만든다. 저장한 경로, 취소하면 None.
+pub fn save_pdf(app: &AppHandle, path: &str, loose: bool, name: &str) -> Res<Option<String>> {
+    source_file(app, path, loose)?;
+    let Some(dest) = ask_save(app, "PDF로 저장", &format!("{name}.pdf"), ("PDF", &["pdf"])) else {
+        return Ok(None);
+    };
+    let dest = with_ext(dest, "pdf");
+    write_pdf(app, path, loose, &dest)?;
+    Ok(Some(display(&dest)))
+}
+
+/// 문서를 보이지 않는 창에 렌더해서 `dest` 에 PDF 로 쓴다. 끝날 때까지 기다린다 (메인 스레드에서 부르지 말 것).
+/// 창 안의 bridge.js(`?print`)가 렌더(`LeafRender.preparePrint()`)가 끝나면 `/__print-ready` 를 요청하고,
+/// 그때 `print_ready` 가 PDF 를 쓴다.
+pub fn write_pdf(app: &AppHandle, path: &str, loose: bool, dest: &Path) -> Res<()> {
     let file = source_file(app, path, loose)?;
     let origin = if cfg!(windows) { "http://leaf.localhost" } else { "leaf://localhost" };
     let enc = |s: &str| s.split('/').map(|p| percent_encoding::utf8_percent_encode(p, percent_encoding::NON_ALPHANUMERIC).to_string()).collect::<Vec<_>>().join("/");
@@ -135,110 +165,211 @@ pub fn open_print_window(app: &AppHandle, path: &str, loose: bool, name: &str) -
         format!("{origin}/vault/{}?print", enc(path))
     };
     let url: tauri::Url = url.parse().map_err(io_err)?;
-    // 이전 인쇄 창이 남아 있으면 닫는다 (한 번에 하나)
-    for (label, w) in app.webview_windows() {
-        if label.starts_with(PRINT_LABEL_PREFIX) {
-            let _ = w.destroy();
-        }
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let label = format!("{PDF_LABEL_PREFIX}{}", SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst));
+    let (tx, rx) = std::sync::mpsc::channel();
+    app.state::<PdfJobs>().0.lock().unwrap_or_else(|e| e.into_inner()).insert(label.clone(), (dest.to_path_buf(), tx));
+    // 화면 크기는 A4 본문 폭에 가깝게 (Mermaid 등이 잰 크기가 인쇄 폭과 비슷하도록)
+    let built = WebviewWindowBuilder::new(app, &label, WebviewUrl::CustomProtocol(url))
+        .title("Leaf PDF")
+        .inner_size(800.0, 1100.0)
+        .visible(false)
+        .focused(false)
+        .skip_taskbar(true)
+        .build();
+    let result = match built {
+        Ok(_) => match rx.recv_timeout(PDF_TIMEOUT) {
+            Ok(r) => r,
+            Err(_) => Err(LeafError::new(ErrorKind::Io, "PDF를 만들지 못했습니다 (시간 초과)")),
+        },
+        Err(e) => Err(io_err(e)),
+    };
+    app.state::<PdfJobs>().0.lock().unwrap_or_else(|e| e.into_inner()).remove(&label);
+    if let Some(w) = app.get_webview_window(&label) {
+        let _ = w.destroy();
     }
-    let label = format!("{PRINT_LABEL_PREFIX}{}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0));
-    let mut b = WebviewWindowBuilder::new(app, &label, WebviewUrl::CustomProtocol(url))
-        .title(format!("인쇄 · {name}"))
-        .inner_size(820.0, 960.0)
-        .min_inner_size(480.0, 400.0);
-    if let Some(main) = app.get_webview_window("main") {
-        if let Ok(pos) = main.outer_position() {
-            let scale = main.scale_factor().unwrap_or(1.0);
-            let p = pos.to_logical::<f64>(scale);
-            b = b.position(p.x + 60.0, p.y + 40.0);
-        }
-    }
-    b.build().map_err(io_err)?;
-    Ok(())
-}
-
-pub fn is_print_window(label: &str) -> bool {
-    label.starts_with(PRINT_LABEL_PREFIX)
-}
-
-/// 인쇄 창의 문서가 준비됐다 (`/__print-ready`). 응답 본문: "native" = 앱이 인쇄 창을 연다, "js" = 문서가 window.print() 를 부른다.
-pub fn print_ready<R: Runtime>(app: &AppHandle<R>, label: &str) -> &'static str {
-    if !is_print_window(label) {
-        return "none";
-    }
-    #[cfg(target_os = "macos")]
-    {
-        let Some(w) = app.get_webview_window(label) else { return "none" };
-        // 응답을 먼저 돌려준 뒤 연다 (스킴 처리 중에 모달을 띄우지 않는다)
-        std::thread::spawn(move || {
-            std::thread::sleep(std::time::Duration::from_millis(150));
-            let _ = w.set_focus();
-            if w.print().is_ok() {
-                watch_print_sheet(w);
-            }
-        });
-        "native"
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        let _ = app;
-        "js"
+    result?;
+    match std::fs::metadata(dest) {
+        Ok(m) if m.len() > 0 => Ok(()),
+        _ => Err(LeafError::new(ErrorKind::Io, "PDF 파일이 만들어지지 않았습니다")),
     }
 }
 
-/// 인쇄가 끝났다 (`/__print-done`, Windows: afterprint). 인쇄 창을 닫는다.
-pub fn print_done<R: Runtime>(app: &AppHandle<R>, label: &str) {
-    if !is_print_window(label) {
+/// 숨은 창의 문서가 렌더를 마쳤다 (`/__print-ready`). PDF 를 쓰기 시작한다. 결과는 `write_pdf` 가 기다린다.
+pub fn print_ready<R: Runtime>(app: &AppHandle<R>, label: &str) {
+    if !label.starts_with(PDF_LABEL_PREFIX) {
         return;
     }
-    if let Some(w) = app.get_webview_window(label) {
-        std::thread::spawn(move || {
-            std::thread::sleep(std::time::Duration::from_millis(300));
-            let _ = w.close();
-        });
+    let Some(jobs) = app.try_state::<PdfJobs>() else { return };
+    let Some((dest, tx)) = jobs.0.lock().unwrap_or_else(|e| e.into_inner()).remove(label) else { return };
+    let Some(w) = app.get_webview_window(label) else {
+        let _ = tx.send(Err(LeafError::new(ErrorKind::Io, "PDF 창이 없습니다")));
+        return;
+    };
+    // 스킴 응답을 먼저 돌려준 뒤 (스킴 처리 안에서 인쇄를 돌리지 않는다)
+    std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        let _ = std::fs::remove_file(&dest); // 덮어쓰기 (이미 있으면 결과 확인이 헷갈리지 않게)
+        platform_pdf(&w, dest, tx);
+    });
+}
+
+#[cfg(not(any(target_os = "macos", windows)))]
+fn platform_pdf<R: Runtime>(_w: &tauri::WebviewWindow<R>, _dest: PathBuf, tx: std::sync::mpsc::Sender<Res<()>>) {
+    let _ = tx.send(Err(LeafError::new(ErrorKind::Io, "이 플랫폼에서는 PDF로 저장할 수 없습니다")));
+}
+
+/// macOS: NSPrintOperation 을 패널 없이 "파일로 저장" 작업으로 돌린다.
+/// `runOperation`(동기)은 WKWebView 에서 빈 페이지가 나올 수 있어, 창에 붙인 modal 실행 + 완료 delegate 를 쓴다.
+#[cfg(target_os = "macos")]
+fn platform_pdf<R: Runtime>(w: &tauri::WebviewWindow<R>, dest: PathBuf, tx: std::sync::mpsc::Sender<Res<()>>) {
+    let fail = tx.clone();
+    let r = w.with_webview(move |pv| {
+        if let Err(e) = unsafe { mac::print_to_pdf(pv.inner().cast(), pv.ns_window().cast(), &dest, tx) } {
+            let _ = fail.send(Err(e));
+        }
+    });
+    if let Err(e) = r {
+        // with_webview 가 실패하면 클로저(와 tx)는 버려지고 write_pdf 는 끊긴 채널로 끝난다
+        eprintln!("PDF: with_webview 실패: {e}");
     }
 }
 
-/// macOS: 인쇄 시트(와 이어지는 "PDF로 저장" 시트)가 모두 닫히면 창을 숨기고, 잠시 뒤 없앤다.
-/// wry 의 인쇄는 완료 콜백이 없어서 창의 `attachedSheet` 를 살핀다. PDF 쓰기가 별도 스레드에서 이어질 수 있어 바로 없애지 않는다.
 #[cfg(target_os = "macos")]
-fn watch_print_sheet<R: Runtime>(w: tauri::WebviewWindow<R>) {
-    use std::time::Duration;
-    let has_sheet = |w: &tauri::WebviewWindow<R>| -> Option<bool> {
-        let (tx, rx) = std::sync::mpsc::channel();
-        w.with_webview(move |pv| {
-            let win = pv.ns_window() as *mut objc2::runtime::AnyObject;
-            let sheet: *mut objc2::runtime::AnyObject = if win.is_null() {
-                std::ptr::null_mut()
-            } else {
-                unsafe { objc2::msg_send![win, attachedSheet] }
-            };
-            let _ = tx.send(!sheet.is_null());
-        })
-        .ok()?;
-        rx.recv_timeout(Duration::from_secs(2)).ok()
-    };
-    let mut seen = false;
-    let mut idle = 0;
-    for _ in 0..(60 * 60 * 2) {
-        std::thread::sleep(Duration::from_millis(500));
-        let Some(open) = has_sheet(&w) else { return }; // 사용자가 창을 닫았다
-        if open {
-            seen = true;
-            idle = 0;
-        } else if seen {
-            idle += 1;
-            // 인쇄 시트 → PDF 저장 시트 사이의 짧은 틈은 기다린다
-            if idle >= 3 {
-                let _ = w.hide();
-                std::thread::sleep(Duration::from_secs(30));
-                let _ = w.destroy();
-                return;
+mod mac {
+    use super::{page, ErrorKind, LeafError, Res};
+    use objc2::rc::Retained;
+    use objc2::runtime::{AnyObject, Bool, NSObject};
+    use objc2::{define_class, msg_send, sel, AllocAnyThread, ClassType};
+    use objc2_foundation::{NSPoint, NSRect, NSSize, NSString, NSURL};
+    use std::ffi::c_void;
+    use std::path::Path;
+    use std::sync::mpsc::Sender;
+
+    type Done = Sender<Res<()>>;
+
+    define_class!(
+        // 인쇄(파일 저장) 작업이 끝나면 불린다. contextInfo 로 결과 채널(Box<Done>)을 받는다.
+        #[unsafe(super(NSObject))]
+        #[name = "LeafPdfPrintDelegate"]
+        struct PdfDelegate;
+
+        impl PdfDelegate {
+            #[unsafe(method(printOperationDidRun:success:contextInfo:))]
+            fn did_run(&self, _op: *mut AnyObject, success: Bool, ctx: *mut c_void) {
+                if ctx.is_null() {
+                    return;
+                }
+                let tx = unsafe { Box::from_raw(ctx.cast::<Done>()) };
+                let _ = tx.send(if success.as_bool() { Ok(()) } else { Err(LeafError::new(ErrorKind::Io, "PDF를 만들지 못했습니다")) });
             }
-        } else if idle > 20 {
-            return; // 시트가 끝내 안 떴다: 창은 사용자가 닫는다
-        } else {
-            idle += 1;
         }
+    );
+
+    extern "C" {
+        // AppKit 상수 (NSPrintInfo.h)
+        static NSPrintSaveJob: &'static NSString;
+        static NSPrintJobSavingURL: &'static NSString;
+    }
+
+    pub unsafe fn print_to_pdf(webview: *mut AnyObject, window: *mut AnyObject, dest: &Path, tx: Done) -> Res<()> {
+        if webview.is_null() || window.is_null() {
+            return Err(LeafError::new(ErrorKind::Io, "PDF 창을 찾지 못했습니다"));
+        }
+        let mm = page::MM;
+        // 공유 설정을 건드리지 않게 복사본을 쓴다
+        let shared: *mut AnyObject = msg_send![objc2::class!(NSPrintInfo), sharedPrintInfo];
+        let info: Retained<AnyObject> = msg_send![shared, copy];
+        let _: () = msg_send![&*info, setPaperSize: NSSize::new(page::WIDTH_MM * mm, page::HEIGHT_MM * mm)];
+        let _: () = msg_send![&*info, setOrientation: 0isize]; // portrait
+        let _: () = msg_send![&*info, setTopMargin: page::TOP_MM * mm];
+        let _: () = msg_send![&*info, setBottomMargin: page::BOTTOM_MM * mm];
+        let _: () = msg_send![&*info, setLeftMargin: page::SIDE_MM * mm];
+        let _: () = msg_send![&*info, setRightMargin: page::SIDE_MM * mm];
+        // 가로는 폭에 맞추고(NSPrintingPaginationModeFit = 1), 세로는 자동으로 나눈다(Automatic = 0)
+        let _: () = msg_send![&*info, setHorizontalPagination: 1isize];
+        let _: () = msg_send![&*info, setVerticalPagination: 0isize];
+        let _: () = msg_send![&*info, setHorizontallyCentered: false];
+        let _: () = msg_send![&*info, setVerticallyCentered: false];
+        let _: () = msg_send![&*info, setJobDisposition: NSPrintSaveJob];
+        let url = NSURL::fileURLWithPath(&NSString::from_str(&dest.to_string_lossy()));
+        let dict: *mut AnyObject = msg_send![&*info, dictionary];
+        let _: () = msg_send![dict, setObject: &*url, forKey: NSPrintJobSavingURL];
+
+        let op: *mut AnyObject = msg_send![webview, printOperationWithPrintInfo: &*info];
+        if op.is_null() {
+            return Err(LeafError::new(ErrorKind::Io, "PDF를 만들지 못했습니다 (인쇄 작업 없음)"));
+        }
+        let _: () = msg_send![op, setShowsPrintPanel: false];
+        let _: () = msg_send![op, setShowsProgressPanel: false];
+        // WKWebView 인쇄 뷰는 크기가 0 이면 빈 페이지가 나온다
+        let view: *mut AnyObject = msg_send![op, view];
+        if !view.is_null() {
+            let bounds: NSRect = msg_send![webview, bounds];
+            let frame = if bounds.size.width > 0.0 { bounds } else { NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(800.0, 1100.0)) };
+            let _: () = msg_send![view, setFrame: frame];
+        }
+        // delegate 는 작고 앱이 살아 있는 동안 한 번만 만든다
+        static DELEGATE: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+        let delegate = *DELEGATE.get_or_init(|| {
+            let d: Retained<PdfDelegate> = msg_send![PdfDelegate::alloc(), init];
+            Retained::into_raw(d) as usize
+        }) as *mut AnyObject;
+        let _ = PdfDelegate::class(); // 클래스 등록 확인
+        let ctx = Box::into_raw(Box::new(tx)).cast::<c_void>();
+        let _: () = msg_send![
+            op,
+            runOperationModalForWindow: window,
+            delegate: delegate,
+            didRunSelector: sel!(printOperationDidRun:success:contextInfo:),
+            contextInfo: ctx
+        ];
+        Ok(())
+    }
+}
+
+/// Windows: WebView2 `PrintToPdf` (A4, 배경 포함, 머리글·바닥글 없음).
+#[cfg(windows)]
+fn platform_pdf<R: Runtime>(w: &tauri::WebviewWindow<R>, dest: PathBuf, tx: std::sync::mpsc::Sender<Res<()>>) {
+    let fail = tx.clone();
+    let r = w.with_webview(move |pv| {
+        use webview2_com::Microsoft::Web::WebView2::Win32::{ICoreWebView2Environment6, ICoreWebView2_7};
+        use webview2_com::PrintToPdfCompletedHandler;
+        use windows::core::{Interface, HSTRING};
+        let start = || -> windows::core::Result<()> {
+            unsafe {
+                let core = pv.controller().CoreWebView2()?;
+                let wv7: ICoreWebView2_7 = core.cast()?;
+                let env6: ICoreWebView2Environment6 = pv.environment().cast()?;
+                let s = env6.CreatePrintSettings()?;
+                let inch = |mm: f64| mm / 25.4;
+                s.SetPageWidth(inch(page::WIDTH_MM))?;
+                s.SetPageHeight(inch(page::HEIGHT_MM))?;
+                s.SetMarginTop(inch(page::TOP_MM))?;
+                s.SetMarginBottom(inch(page::BOTTOM_MM))?;
+                s.SetMarginLeft(inch(page::SIDE_MM))?;
+                s.SetMarginRight(inch(page::SIDE_MM))?;
+                s.SetShouldPrintBackgrounds(true)?;
+                s.SetShouldPrintHeaderAndFooter(false)?;
+                let path = HSTRING::from(dest.to_string_lossy().as_ref());
+                let done = tx.clone();
+                let handler = PrintToPdfCompletedHandler::create(Box::new(move |hr, ok| {
+                    let _ = done.send(match hr {
+                        Ok(()) if ok => Ok(()),
+                        Ok(()) => Err(LeafError::new(ErrorKind::Io, "PDF를 만들지 못했습니다")),
+                        Err(e) => Err(LeafError::new(ErrorKind::Io, format!("PDF를 만들지 못했습니다: {e}"))),
+                    });
+                    Ok(())
+                }));
+                wv7.PrintToPdf(&path, &s, &handler)?;
+            }
+            Ok(())
+        };
+        if let Err(e) = start() {
+            let _ = fail.send(Err(LeafError::new(ErrorKind::Io, format!("PDF를 만들지 못했습니다: {e}"))));
+        }
+    });
+    if let Err(e) = r {
+        eprintln!("PDF: with_webview 실패: {e}");
     }
 }
