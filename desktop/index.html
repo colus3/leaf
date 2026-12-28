@@ -40,6 +40,17 @@
         </button>
         <span id="doc-title"></span><span id="dirty-dot" hidden></span>
         <span id="toolbar-spacer"></span>
+        <div id="edit-view" class="seg" role="group" aria-label="편집 보기" hidden>
+          <button data-view="edit" title="편집만 (⌘\)" aria-label="편집만">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 20h9"/><path d="M16.4 3.6a2.1 2.1 0 1 1 3 3L7 19l-4 1 1-4Z"/></svg>
+          </button>
+          <button data-view="split" title="나란히 보기 (⌘\)" aria-label="나란히 보기">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M12 4v16"/></svg>
+          </button>
+          <button data-view="preview" title="미리보기만 (⌘\)" aria-label="미리보기만">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7S2 12 2 12Z"/><circle cx="12" cy="12" r="3"/></svg>
+          </button>
+        </div>
         <button id="btn-edit" hidden>편집</button>
         <button id="btn-save" hidden>저장</button>
         <button id="btn-cancel" hidden>취소</button>
@@ -62,7 +73,11 @@
           <div id="ext-note">다른 앱에서 고쳐 저장하면 Leaf가 변경을 알아채고, 동기화할 때 함께 커밋합니다.</div>
         </div>
         <iframe id="viewer" hidden></iframe>
-        <textarea id="editor" spellcheck="false" hidden></textarea>
+        <div id="editwrap" class="view-split" hidden>
+          <textarea id="editor" spellcheck="false"></textarea>
+          <div id="split-handle" role="separator" aria-orientation="vertical" title="끌어서 비율 조절 (두 번 누르면 반반)"></div>
+          <iframe id="preview" title="미리보기"></iframe>
+        </div>
       </div>
       <div id="backlinks" hidden><div id="backlinks-head"></div><div id="backlinks-list" hidden></div></div>
       <div id="toast" hidden></div>

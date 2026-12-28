@@ -91,6 +91,7 @@ const state = {
 const el = {
   tree: $("tree"), results: $("results"), search: $<HTMLInputElement>("search"),
   viewer: $<HTMLIFrameElement>("viewer"), editor: $<HTMLTextAreaElement>("editor"),
+  editwrap: $("editwrap"), preview: $<HTMLIFrameElement>("preview"), editView: $("edit-view"),
   empty: $("empty"), external: $("external"), title: $("doc-title"), dirtyDot: $("dirty-dot"),
   btnBack: $<HTMLButtonElement>("btn-back"), btnForward: $<HTMLButtonElement>("btn-forward"),
   btnEdit: $<HTMLButtonElement>("btn-edit"), btnSave: $<HTMLButtonElement>("btn-save"), btnCancel: $<HTMLButtonElement>("btn-cancel"),
@@ -170,7 +171,7 @@ async function loadTitles() {
 
 function showEmpty(message: string) {
   closeLoose();
-  el.viewer.hidden = true; el.editor.hidden = true; el.external.hidden = true; el.empty.hidden = false;
+  el.viewer.hidden = true; hideEditor(); el.external.hidden = true; el.empty.hidden = false;
   state.external = null;
   $("empty-msg").textContent = message;
   $("btn-open-empty").hidden = !!state.vault; $("btn-clone-empty").hidden = !!state.vault;
@@ -736,7 +737,7 @@ async function show(path: string, hash: string, bust = false, launch = false) {
   const info = isMarkdown(path) ? null : await invoke<ExternalInfo>("external_info", { path }).catch(() => null);
   if (state.current?.path !== path) return; // 기다리는 동안 다른 문서를 눌렀다
   state.external = info?.external ? info : null;
-  el.empty.hidden = true; el.editor.hidden = true;
+  el.empty.hidden = true; hideEditor();
   el.external.hidden = !state.external; el.viewer.hidden = !!state.external;
   if (state.external) {
     el.viewer.src = "about:blank";
@@ -833,6 +834,7 @@ function updateToolbar() {
   el.btnEdit.hidden = !canEdit || state.editing;
   el.btnSave.hidden = !state.editing; el.btnCancel.hidden = !state.editing;
   el.dirtyDot.hidden = !(state.editing && state.dirty);
+  el.editView.hidden = !state.editing;
 }
 
 async function goBack() {
@@ -895,7 +897,7 @@ function showLoose(a: LooseAction, hash = "") {
   if (state.current && findNode(state.tree, state.current.path)) { state.back.push(state.current); state.forward = []; }
   state.current = null; state.external = null; state.treeDir = null; state.loose = a;
   state.editing = false; state.dirty = false; setExternalChange(false);
-  el.empty.hidden = true; el.editor.hidden = true; el.external.hidden = true; el.viewer.hidden = false;
+  el.empty.hidden = true; hideEditor(); el.external.hidden = true; el.viewer.hidden = false;
   el.viewer.src = `${ORIGIN}${a.url_path}?_=${Date.now()}${hash}`;
   el.title.textContent = a.markdown ? a.name.replace(/\.(md|markdown)$/i, "") : a.name;
   el.bl.hidden = true; backlinksFor = null;
@@ -953,7 +955,8 @@ $("loose-open-folder").addEventListener("click", async () => {
 // 문서(iframe) 안의 bridge.js가 postMessage로 클릭한 링크를 보낸다.
 
 window.addEventListener("message", (ev) => {
-  if (ev.source !== el.viewer.contentWindow) return;
+  // 편집 중 미리보기의 링크도 같은 처리: 외부는 브라우저, 내부는 navigate(저장 안 한 변경이 있으면 버릴지 묻는다)
+  if (ev.source !== el.viewer.contentWindow && ev.source !== el.preview.contentWindow) return;
   const data = ev.data as { leaf?: string; href?: string; raw?: string } | null;
   if (data?.leaf === "link" && data.href) void handleLink(data.href, data.raw ?? "");
 });
@@ -1150,7 +1153,8 @@ function placeCaretAfterTitle() {
     if (/^\n/.test(rest) && rest.trim() === "") pos += 1;
   }
   el.editor.setSelectionRange(pos, pos);
-  el.editor.focus();
+  editorChanged();
+  if (editView !== "preview") el.editor.focus();
 }
 
 /** "새 폴더": 만든 뒤 트리에서 펼쳐 보이고 그 폴더를 고른 상태로 둔다. */
@@ -1178,9 +1182,12 @@ function newDocShortcut() {
 }
 // 문서(iframe)에 포커스가 있을 때의 단축키는 bridge.js가 postMessage로 넘긴다.
 window.addEventListener("message", (ev) => {
-  if (ev.source !== el.viewer.contentWindow) return;
+  if (ev.source !== el.viewer.contentWindow && ev.source !== el.preview.contentWindow) return;
   const data = ev.data as { leaf?: string; key?: string } | null;
-  if (data?.leaf === "key" && data.key === "n") newDocShortcut();
+  if (data?.leaf !== "key") return;
+  if (data.key === "n") newDocShortcut();
+  else if (data.key === "s" && state.editing) void saveEdit();
+  else if (data.key === "\\" && state.editing) cycleEditView();
 });
 
 // ---------------------------------------------------------------- 편집
@@ -1191,9 +1198,10 @@ async function startEdit() {
     el.editor.value = await invoke<string>("read_text", { path: state.current.path });
   } catch (e) { toast(errMsg(e), true); return; }
   state.editing = true; state.dirty = false;
-  el.viewer.hidden = true; el.editor.hidden = false;
+  el.viewer.hidden = true;
+  showEditor(state.current.path);
   updateToolbar();
-  el.editor.focus();
+  if (editView !== "preview") el.editor.focus();
 }
 
 /** 저장한다. 저장했으면 true. */
@@ -1254,17 +1262,206 @@ async function confirmDiscard(): Promise<boolean> {
 
 function cancelEditSilently() {
   state.editing = false; state.dirty = false;
-  el.editor.hidden = true; el.viewer.hidden = false;
+  hideEditor(); el.viewer.hidden = false;
   updateToolbar();
 }
 
-el.editor.addEventListener("input", () => { state.dirty = true; updateToolbar(); });
+el.editor.addEventListener("input", () => { state.dirty = true; updateToolbar(); editorChanged(); });
 el.editor.addEventListener("keydown", (e) => {
   if (e.key === "Tab") { // 탭 문자 대신 공백 2칸
     e.preventDefault();
     document.execCommand("insertText", false, "  ");
   }
 });
+
+// ---------------------------------------------------------------- 편집 보기 (편집만 / 나란히 / 미리보기만)
+// 미리보기는 문서 보기와 같은 껍데기(scheme.rs, `?preview`)를 iframe에 띄우고, 편집기 내용을 postMessage로 보내 다시 그린다.
+// 앱(tauri://)과 iframe(leaf://)은 출처가 달라 contentWindow.LeafRender 를 직접 부를 수 없다. 받는 쪽은 bridge.js.
+
+type EditView = "edit" | "split" | "preview";
+const EDIT_VIEW_KEY = "leaf.editView";
+const EDIT_SPLIT_KEY = "leaf.editSplit";
+const EDIT_VIEWS: EditView[] = ["edit", "split", "preview"];
+
+/** 저장한 보기. 처음이면 창이 넓을 때(900px 이상) 나란히, 좁으면 편집만. */
+function initialEditView(): EditView {
+  const saved = localStorage.getItem(EDIT_VIEW_KEY) as EditView | null;
+  if (saved && EDIT_VIEWS.includes(saved)) return saved;
+  return window.innerWidth >= 900 ? "split" : "edit";
+}
+let editView: EditView = initialEditView();
+
+const preview = {
+  path: null as string | null, // iframe에 띄운 문서 (편집 중인 문서)
+  ready: false,                // bridge.js가 preview-ready를 보냈다
+  timer: 0,
+};
+
+function showEditor(path: string) {
+  editView = initialEditView();
+  el.editwrap.hidden = false;
+  preview.path = path; preview.ready = false;
+  lineTops = null; lastSyncedLine = -1;
+  applyEditView();
+}
+
+function hideEditor() {
+  el.editwrap.hidden = true;
+  clearTimeout(preview.timer);
+  if (preview.path) { preview.path = null; preview.ready = false; el.preview.src = "about:blank"; }
+}
+
+function previewShown(): boolean { return !el.editwrap.hidden && editView !== "edit"; }
+
+function applyEditView() {
+  el.editwrap.classList.remove("view-edit", "view-split", "view-preview");
+  el.editwrap.classList.add(`view-${editView}`);
+  el.editView.querySelectorAll<HTMLButtonElement>("button[data-view]").forEach((b) => {
+    const on = b.dataset.view === editView;
+    b.classList.toggle("on", on);
+    b.setAttribute("aria-pressed", String(on));
+  });
+  lineTops = null; // 편집기 폭이 바뀌면 줄 위치도 바뀐다
+  if (!previewShown() || !preview.path) return;
+  // 미리보기를 처음 보일 때 띄운다 (편집만 보기에서는 띄우지 않는다)
+  if (!el.preview.src || el.preview.src === "about:blank") {
+    preview.ready = false;
+    el.preview.src = previewURL(preview.path);
+  } else sendPreview();
+}
+
+function previewURL(path: string): string {
+  const enc = path.split("/").map(encodeURIComponent).join("/");
+  return `${ORIGIN}/vault/${enc}?preview&_=${Date.now()}`;
+}
+
+function setEditView(v: EditView) {
+  const wasEditorFocused = document.activeElement === el.editor;
+  editView = v;
+  try { localStorage.setItem(EDIT_VIEW_KEY, v); } catch { /* 저장 실패는 무시 */ }
+  applyEditView();
+  if (v !== "preview" && (wasEditorFocused || document.activeElement === document.body || document.activeElement === el.preview)) el.editor.focus();
+}
+
+/** ⌘\ / Ctrl+\: 편집만 → 나란히 → 미리보기만 → … */
+function cycleEditView() {
+  setEditView(EDIT_VIEWS[(EDIT_VIEWS.indexOf(editView) + 1) % EDIT_VIEWS.length]);
+}
+
+el.editView.addEventListener("click", (e) => {
+  const b = (e.target as HTMLElement).closest<HTMLButtonElement>("button[data-view]");
+  if (b) setEditView(b.dataset.view as EditView);
+});
+
+/** 편집기 내용이 바뀌었다 (입력, 다시 불러오기 등): 줄 위치를 다시 재고 미리보기를 ~150ms 뒤에 다시 그린다. */
+function editorChanged() {
+  lineTops = null;
+  if (!previewShown()) return;
+  clearTimeout(preview.timer);
+  preview.timer = window.setTimeout(sendPreview, 150);
+}
+
+function postPreview(msg: Record<string, unknown>) {
+  // 대상 iframe은 우리 스킴(leaf://, http://leaf.localhost)의 문서다. 커스텀 스킴 origin은 환경마다 표기가 달라 "*"로 보낸다.
+  el.preview.contentWindow?.postMessage(msg, "*");
+}
+
+function sendPreview() {
+  clearTimeout(preview.timer);
+  if (!previewShown() || !preview.ready) return;
+  const line = editView === "split" ? topLine() : null;
+  if (line !== null) lastSyncedLine = line;
+  postPreview({ leaf: "preview-update", source: el.editor.value, line });
+}
+
+window.addEventListener("message", (ev) => {
+  if (ev.source !== el.preview.contentWindow || !preview.path) return;
+  const data = ev.data as { leaf?: string } | null;
+  if (data?.leaf === "preview-ready") { preview.ready = true; sendPreview(); }
+});
+
+// 스크롤 동기화 (편집기 → 미리보기): 편집기 맨 위에 보이는 원문 줄을 미리보기 맨 위로.
+// 긴 줄은 textarea 안에서 여러 줄로 접히므로, 같은 글꼴·폭의 보이지 않는 div로 각 원문 줄의 위치를 잰다.
+let lineTops: number[] | null = null;
+function measureLineTops(): number[] {
+  if (lineTops) return lineTops;
+  const ta = el.editor, cs = getComputedStyle(ta);
+  const m = document.createElement("div");
+  Object.assign(m.style, {
+    position: "absolute", visibility: "hidden", left: "-99999px", top: "0", boxSizing: "border-box",
+    width: `${ta.clientWidth}px`, font: cs.font, letterSpacing: cs.letterSpacing, tabSize: cs.tabSize,
+    padding: `${cs.paddingTop} ${cs.paddingRight} 0 ${cs.paddingLeft}`, whiteSpace: "pre-wrap", overflowWrap: "break-word",
+  } as Partial<CSSStyleDeclaration>);
+  const frag = document.createDocumentFragment();
+  for (const line of ta.value.split("\n")) {
+    const d = document.createElement("div");
+    d.textContent = line || "\u200b";
+    frag.appendChild(d);
+  }
+  m.appendChild(frag);
+  document.body.appendChild(m);
+  lineTops = Array.from(m.children, (c) => (c as HTMLElement).offsetTop);
+  m.remove();
+  return lineTops;
+}
+
+/** 편집기 맨 위에 보이는 원문 줄 (0부터) */
+function topLine(): number {
+  const ta = el.editor;
+  if (ta.scrollTop <= 0 || ta.clientWidth === 0) return 0;
+  const tops = measureLineTops();
+  if (ta.scrollTop >= ta.scrollHeight - ta.clientHeight - 1) return tops.length - 1; // 맨 아래
+  const y = ta.scrollTop + parseFloat(getComputedStyle(ta).paddingTop);
+  let lo = 0, hi = tops.length - 1;
+  while (lo < hi) { const mid = (lo + hi + 1) >> 1; if (tops[mid] <= y) lo = mid; else hi = mid - 1; }
+  return lo;
+}
+
+let syncRaf = 0, lastSyncedLine = -1;
+el.editor.addEventListener("scroll", () => {
+  if (editView !== "split" || !preview.ready) return;
+  cancelAnimationFrame(syncRaf);
+  syncRaf = requestAnimationFrame(() => {
+    const line = topLine();
+    if (line === lastSyncedLine) return;
+    lastSyncedLine = line;
+    postPreview({ leaf: "preview-line", line });
+  });
+});
+window.addEventListener("resize", () => { lineTops = null; });
+
+// 나란히 보기 경계: 끌어서 비율 조절 (20%~80%), 두 번 누르면 반반. 비율은 기억한다.
+{
+  const handle = $("split-handle");
+  const clamp = (r: number) => Math.min(0.8, Math.max(0.2, r));
+  const apply = (r: number) => { el.editwrap.style.setProperty("--split", String(clamp(r))); lineTops = null; };
+  const save = () => { try { localStorage.setItem(EDIT_SPLIT_KEY, el.editwrap.style.getPropertyValue("--split")); } catch { /* 무시 */ } };
+  const saved = Number(localStorage.getItem(EDIT_SPLIT_KEY));
+  apply(saved > 0 ? saved : 0.5);
+  let raf = 0;
+  handle.addEventListener("pointerdown", (down) => {
+    if (down.button !== 0) return;
+    down.preventDefault();
+    handle.setPointerCapture(down.pointerId);
+    document.body.classList.add("resizing");
+    const box = el.editwrap.getBoundingClientRect();
+    const move = (e: PointerEvent) => {
+      cancelAnimationFrame(raf);
+      raf = requestAnimationFrame(() => apply((e.clientX - box.left) / box.width));
+    };
+    const up = () => {
+      handle.removeEventListener("pointermove", move);
+      handle.removeEventListener("pointerup", up);
+      handle.removeEventListener("pointercancel", up);
+      document.body.classList.remove("resizing");
+      save();
+    };
+    handle.addEventListener("pointermove", move);
+    handle.addEventListener("pointerup", up);
+    handle.addEventListener("pointercancel", up);
+  });
+  handle.addEventListener("dblclick", () => { apply(0.5); save(); });
+}
 
 // ---------------------------------------------------------------- 외부 변경 감지
 
@@ -1286,6 +1483,7 @@ $("banner-reload").addEventListener("click", async () => {
   if (state.dirty && !(await ask("저장하지 않은 수정 내용이 사라집니다.", { title: "다시 불러오기", okLabel: "다시 불러오기", cancelLabel: "취소", kind: "warning" }))) return;
   try {
     el.editor.value = await invoke<string>("read_text", { path: state.current.path });
+    editorChanged();
     state.dirty = false;
     setExternalChange(false);
     updateToolbar();
@@ -2765,6 +2963,7 @@ window.addEventListener("keydown", (e) => {
   if (e.key === "k") { e.preventDefault(); el.search.focus(); el.search.select(); }
   else if (e.key.toLowerCase() === "n" && !e.shiftKey && !e.altKey) { e.preventDefault(); newDocShortcut(); }
   else if (e.key === "s" && state.editing) { e.preventDefault(); void saveEdit(); }
+  else if (e.key === "\\" && state.editing && !e.shiftKey && !e.altKey) { e.preventDefault(); cycleEditView(); }
   else if (e.key === "e" && !state.editing) { e.preventDefault(); void startEdit(); }
   else if (e.key === "[") { e.preventDefault(); void goBack(); }
   else if (e.key === "]") { e.preventDefault(); void goForward(); }

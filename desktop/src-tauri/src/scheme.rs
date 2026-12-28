@@ -51,7 +51,9 @@ pub fn handle<R: Runtime>(ctx: UriSchemeContext<'_, R>, req: Request<Vec<u8>>) -
     if let Some(rest) = route.strip_prefix("/vault/") {
         let Some(file) = state.abs_path(rest) else { return not_found(route) };
         let raw = query.split('&').any(|q| q == "raw");
-        return if raw { serve_raw(&file) } else { serve_document(app, &file, &origin) };
+        // `?preview`: 편집 중 나란히 보기의 미리보기. 껍데기에 LEAF.preview = true 를 넣는다 (스크립트 실행 안 함).
+        let preview = query.split('&').any(|q| q == "preview");
+        return if raw { serve_raw(&file) } else { serve_document(app, &file, &origin, preview) };
     }
     if let Some(rest) = route.strip_prefix("/loose/") {
         return serve_loose(app, rest, &origin);
@@ -70,7 +72,7 @@ fn serve_loose<R: Runtime>(app: &AppHandle<R>, rest: &str, origin: &str) -> Resp
     let Some(file) = app.state::<crate::open::OpenState>().loose() else { return not_found(rest) };
     let name = file.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     if rest == name {
-        let ctx = ShellCtx { wikilink_base: format!("{origin}/loose/"), vault: false };
+        let ctx = ShellCtx { wikilink_base: format!("{origin}/loose/"), vault: false, preview: false };
         return match kind_of(&file) {
             Kind::Markdown => shell(app, &file, origin, "markdown", None, &ctx),
             Kind::Code(lang) => shell(app, &file, origin, "code", lang, &ctx),
@@ -157,10 +159,11 @@ fn looks_like_text(file: &Path) -> bool {
 }
 
 /// md·텍스트는 렌더링 껍데기로 감싸고, HTML은 브리지만 주입해서, 나머지는 그대로 보낸다.
-fn serve_document<R: Runtime>(app: &AppHandle<R>, file: &Path, origin: &str) -> Response<Vec<u8>> {
+fn serve_document<R: Runtime>(app: &AppHandle<R>, file: &Path, origin: &str, preview: bool) -> Response<Vec<u8>> {
+    let ctx = ShellCtx { preview, ..ShellCtx::vault(origin) };
     match kind_of(file) {
-        Kind::Markdown => shell(app, file, origin, "markdown", None, &ShellCtx::vault(origin)),
-        Kind::Code(lang) => shell(app, file, origin, "code", lang, &ShellCtx::vault(origin)),
+        Kind::Markdown => shell(app, file, origin, "markdown", None, &ctx),
+        Kind::Code(lang) => shell(app, file, origin, "code", lang, &ctx),
         Kind::Html => serve_html(file, origin),
         // External 은 UI가 기본 앱으로 열고 iframe에 싣지 않는다. 직접 요청되면 원본을 준다.
         Kind::Inline | Kind::External => serve_raw(file),
@@ -183,11 +186,13 @@ struct ShellCtx {
     wikilink_base: String,
     /// 볼트의 파일 목록·별칭을 넣는가 (없는 위키링크 표시). 단독 보기는 넣지 않는다.
     vault: bool,
+    /// 편집 중 미리보기 (`?preview`). 렌더러가 문서 안 스크립트를 실행하지 않고, 앱이 `LeafRender.update`로 다시 그린다.
+    preview: bool,
 }
 
 impl ShellCtx {
     fn vault(origin: &str) -> Self {
-        ShellCtx { wikilink_base: format!("{origin}/wikilink/"), vault: true }
+        ShellCtx { wikilink_base: format!("{origin}/wikilink/"), vault: true, preview: false }
     }
 }
 
@@ -198,6 +203,7 @@ fn shell<R: Runtime>(app: &AppHandle<R>, file: &Path, origin: &str, mode: &str, 
         "mode": mode,
         "source": source,
         "language": language,
+        "preview": ctx.preview,
         // 경로 prefix 라우팅에 맞춘 URL 접두어 (leaf.js가 읽는다)
         "appBase": format!("{origin}/app/"),
         "wikilinkBase": ctx.wikilink_base,

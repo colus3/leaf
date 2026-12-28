@@ -142,8 +142,27 @@ body.resizing #viewer { pointer-events: none; }
 #ext-error { color: var(--leaf-red); max-width: 520px; }
 #ext-note { color: var(--leaf-muted); font-size: var(--leaf-font-size-small); max-width: 420px; }
 #external .actions { display: flex; gap: var(--leaf-space-sm); }
+/* 편집: 왼쪽 원문(textarea) | 손잡이 | 오른쪽 미리보기(iframe). 보기는 #editwrap 의 view-edit / view-split / view-preview */
+#editwrap { position: absolute; inset: 0; display: flex; --split: 0.5; }
+#editwrap[hidden] { display: none; }
+#editwrap.view-edit #split-handle, #editwrap.view-edit #preview { display: none; }
+#editwrap.view-preview #split-handle, #editwrap.view-preview #editor { display: none; }
+#editwrap.view-split #editor { flex: 0 0 calc(var(--split) * 100%); padding: var(--leaf-space-xl) var(--leaf-space-lg); }
+#preview { flex: 1; min-width: 0; height: 100%; border: 0; display: block; background: var(--leaf-bg); }
+#split-handle {
+  flex: none; width: 1px; background: var(--leaf-border); position: relative; cursor: col-resize; z-index: 2;
+}
+/* 잡기 쉽게 경계선 양쪽 4px 씩 */
+#split-handle::before { content: ""; position: absolute; top: 0; bottom: 0; left: -4px; right: -4px; }
+#split-handle:hover, body.resizing #split-handle { background: var(--leaf-accent); }
+body.resizing #preview { pointer-events: none; }
+#edit-view { align-self: center; margin-right: var(--leaf-space-xs); }
+#edit-view[hidden] { display: none; }
+#edit-view button { display: inline-flex; align-items: center; padding: 3px 8px; color: var(--leaf-muted); }
+#edit-view button.on { color: var(--leaf-accent); }
+#edit-view svg { width: 15px; height: 15px; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
 #editor {
-  position: absolute; inset: 0; width: 100%; height: 100%; resize: none; border: 0; border-radius: 0;
+  flex: 1; min-width: 0; height: 100%; resize: none; border: 0; border-radius: 0;
   padding: var(--leaf-space-xl) max(var(--leaf-space-xl), calc((100% - var(--leaf-measure)) / 2));
   font: 15px / var(--leaf-line-body) var(--leaf-font-family-mono);
   -webkit-user-select: text; user-select: text; tab-size: 2;
