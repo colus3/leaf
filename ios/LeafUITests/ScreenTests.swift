@@ -218,6 +218,51 @@ final class ScreenTests: XCTestCase {
         sleep(2)
         shot("phone-backlinks-tab")
     }
+    /// 쓰면서 미리보기: iPad는 나란히 → 미리보기 → 편집, iPhone은 편집 ↔ 미리보기. 입력이 미리보기에 반영된다.
+    func testEditorPreview() throws {
+        let vault = try XCTUnwrap(ProcessInfo.processInfo.environment["LEAF_TEST_VAULT"])
+        let path = vault + "/wiki/미리보기 테스트.md"
+        let source = "# 미리보기 테스트\n\n홈: [[index]], 없는 문서: [[아직 없음]]\n\n![[leaf.svg|80]]\n\n> [!tip] 팁\n> callout도 보입니다.\n\n"
+        try source.write(toFile: path, atomically: true, encoding: .utf8)
+        addTeardownBlock { try? FileManager.default.removeItem(atPath: path) }
+        try launch(["-LeafOpenDoc", "wiki/미리보기 테스트.md", "-LeafEdit", "YES"])
+        let editor = app.textViews.firstMatch
+        XCTAssertTrue(editor.waitForExistence(timeout: 10))
+
+        if isPad {
+            let split = app.buttons["나란히"]
+            XCTAssertTrue(split.waitForExistence(timeout: 5))
+            split.tap()
+            XCTAssertTrue(app.webViews.staticTexts["callout도 보입니다."].waitForExistence(timeout: 10))
+            editor.tap()
+            editor.typeText("## 새로 쓴 헤딩\n")
+            XCTAssertTrue(app.webViews.staticTexts["새로 쓴 헤딩"].waitForExistence(timeout: 10), "입력이 미리보기에 반영돼야 한다")
+            sleep(1)
+            shot("pad-editor-split")
+            app.buttons["미리보기"].tap()
+            XCTAssertFalse(editor.waitForExistence(timeout: 1))
+            shot("pad-editor-preview")
+            app.buttons["편집"].tap()
+            XCTAssertTrue(editor.waitForExistence(timeout: 5))
+            shot("pad-editor-edit")
+        } else {
+            // 이전 실행에서 미리보기로 끝났으면 편집으로 돌린다.
+            let back = app.buttons["원문 편집"]
+            if back.exists {
+                back.tap()
+            }
+            editor.tap()
+            editor.typeText("## 새로 쓴 헤딩\n")
+            shot("phone-editor-edit")
+            app.buttons["미리보기"].tap()
+            XCTAssertTrue(app.webViews.staticTexts["새로 쓴 헤딩"].waitForExistence(timeout: 10))
+            XCTAssertTrue(app.webViews.staticTexts["callout도 보입니다."].exists)
+            sleep(1)
+            shot("phone-editor-preview")
+            app.buttons["원문 편집"].tap()
+            XCTAssertTrue(editor.waitForExistence(timeout: 5))
+        }
+    }
 }
 
 /// 실제 GitHub 저장소로 clone → 동기화 시트 → 편집 → Commit+Push를 앱 UI로 확인한다.
@@ -282,4 +327,5 @@ final class RemoteFlowTests: XCTestCase {
         XCTAssertTrue(done.waitForExistence(timeout: 60), "push가 성공해야 한다")
         shot("6-pushed")
     }
+
 }

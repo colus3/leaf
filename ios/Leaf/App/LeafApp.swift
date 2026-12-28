@@ -27,6 +27,9 @@ struct LeafApp: App {
                 Button(workspace.isEditing ? "읽기 모드" : "편집 모드") { workspace.toggleEditing() }
                     .keyboardShortcut("e")
                     .disabled(!workspace.canEditSelection)
+                Button("미리보기 전환") { workspace.requestPreviewToggle() }
+                    .keyboardShortcut("p", modifiers: [.command, .shift])
+                    .disabled(!workspace.canPreviewSelection)
             }
             CommandMenu("이동") {
                 Button("뒤로") { workspace.goBack() }

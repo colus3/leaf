@@ -7,6 +7,9 @@ import WebKit
 @MainActor
 final class LeafSchemeHandler: NSObject, WKURLSchemeHandler {
     weak var workspace: Workspace?
+    /// 편집기 미리보기: `leaf://vault/<경로>?preview` 요청에 디스크 대신 이 내용(편집 중인 원문)을 렌더링한다.
+    /// nil이면 preview 요청도 디스크 내용을 쓴다.
+    var previewSource: (@MainActor () -> String?)?
 
     private static let webRoot = Bundle.main.url(forResource: "web", withExtension: nil)
 
@@ -44,7 +47,9 @@ final class LeafSchemeHandler: NSObject, WKURLSchemeHandler {
 
         case LeafURL.vaultHost:
             guard let file = workspace?.fileURL(forVaultPath: path) else { return notFound(path) }
-            let raw = url.query()?.contains("raw") == true
+            let query = url.query() ?? ""
+            if query.contains("preview") { return servePreview(file) }
+            let raw = query.contains("raw")
             return raw ? serveRaw(file) : serveDocument(file)
 
         case LeafURL.wikilinkHost:
@@ -73,6 +78,21 @@ final class LeafSchemeHandler: NSObject, WKURLSchemeHandler {
         default:
             return serveRaw(file)
         }
+    }
+
+    /// 편집기 미리보기 껍데기. 문서 보기와 같은 URL(같은 origin·기준 경로)에서 열리므로 상대 경로 이미지·위키링크가 똑같이 보인다.
+    private func servePreview(_ file: URL) -> (Int, Data, String) {
+        let source: String
+        if let text = previewSource?() {
+            source = text
+        } else if let data = try? Data(contentsOf: file) {
+            source = String(decoding: data, as: UTF8.self)
+        } else {
+            return notFound(file.path)
+        }
+        let html = RenderPage.html(source: source, mode: .markdown, title: file.lastPathComponent,
+                                   pages: workspace?.pagePaths ?? [], aliases: workspace?.aliasNames ?? [], preview: true)
+        return (200, Data(html.utf8), "text/html; charset=utf-8")
     }
 
     private func serveRaw(_ file: URL) -> (Int, Data, String) {

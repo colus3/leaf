@@ -38,6 +38,8 @@ final class Workspace {
     var isEditing = false
     /// 값이 바뀌면 열린 편집기가 즉시 저장한다 (⌘S).
     private(set) var saveRequest = 0
+    /// 값이 바뀌면 열린 편집기가 미리보기 배치를 다음 것으로 바꾼다 (⌘⇧P).
+    private(set) var previewToggleRequest = 0
 
     private(set) var backlinks: [URL: [Backlink]] = [:]
     /// git 동기화 상태와 동작
@@ -425,6 +427,18 @@ final class Workspace {
 
     func requestSave() {
         saveRequest += 1
+    }
+
+    /// 편집기의 편집/나란히/미리보기 전환을 요청한다. markdown 편집 중에만 의미가 있다.
+    func requestPreviewToggle() {
+        guard isEditing else { return }
+        previewToggleRequest += 1
+    }
+
+    /// 편집 중인 문서가 markdown이라 미리보기를 쓸 수 있는지
+    var canPreviewSelection: Bool {
+        guard isEditing, let selection else { return false }
+        return DocumentKind(url: selection) == .markdown
     }
 
     /// 볼트 안의 텍스트 파일을 원자적으로 저장하고, 보기 화면이 새 내용을 다시 그리게 한다.

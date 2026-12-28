@@ -7,7 +7,9 @@ enum RenderPage {
         case code(language: String?)
     }
 
-    static func html(source: String, mode: Mode, title: String, pages: [String] = [], aliases: [String] = []) -> String {
+    /// - preview: 편집기 미리보기용 껍데기. `window.LEAF.preview = true`를 넣어 leaf.js가 문서 안 스크립트를 실행하지 않고
+    ///   `LeafRender.update(source)`/`scrollToLine(line)`로 다시 그릴 수 있게 한다.
+    static func html(source: String, mode: Mode, title: String, pages: [String] = [], aliases: [String] = [], preview: Bool = false) -> String {
         // pages: 볼트 파일 상대경로. leaf.js가 없는 위키링크에 a.wikilink.missing을 붙이는 데 쓴다.
         struct Payload: Encodable {
             var mode: String
@@ -15,10 +17,13 @@ enum RenderPage {
             var language: String?
             var pages: [String]
             var aliases: [String]
+            /// nil이면 JSON에 넣지 않는다 (문서 보기 껍데기는 그대로).
+            var preview: Bool?
         }
+        let previewFlag: Bool? = preview ? true : nil
         let payload: Payload = switch mode {
-        case .markdown: Payload(mode: "markdown", source: source, language: nil, pages: pages, aliases: aliases)
-        case .code(let language): Payload(mode: "code", source: source, language: language, pages: pages, aliases: aliases)
+        case .markdown: Payload(mode: "markdown", source: source, language: nil, pages: pages, aliases: aliases, preview: previewFlag)
+        case .code(let language): Payload(mode: "code", source: source, language: language, pages: pages, aliases: aliases, preview: previewFlag)
         }
         // JSONEncoder는 "/"를 "\/"로 이스케이프하므로 문서 안의 </script>가 태그를 닫지 못한다.
         let json = (try? JSONEncoder().encode(payload)).map { String(decoding: $0, as: UTF8.self) } ?? "{}"
