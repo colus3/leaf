@@ -60,6 +60,11 @@ shared/samples/    렌더러·앱 확인용 샘플 볼트 (llm-wiki)
 - HTML 껍데기는 `window.LEAF = {mode: "markdown"|"code", source, language, appBase?, wikilinkBase?}`를 넣고 vendor 스크립트와 `leaf.js`를 로드한다 (`ios/Leaf/Rendering/RenderPage.swift`)
   - `appBase`: 번들 파일 접두어(기본: `leaf.js`가 있는 디렉토리), `wikilinkBase`: 위키링크 접두어(기본: `leaf://wikilink/`). 상세는 `design/README.md`
   - `pages`(볼트 상대경로 배열) 또는 `exists(name)`: 주면 없는 위키링크에 `a.wikilink.missing`이 붙는다. 앱은 이 링크 클릭 시 새 문서 만들기를 제안한다
+- 미리보기(편집기 옆): 껍데기에 `window.LEAF.preview = true`를 넣으면 문서 안 `<script>`를 실행하지 않는다.
+  앱은 페이지를 다시 로드하지 않고 `window.LeafRender`로 갱신한다
+  - `update(source)` 다시 렌더(스크롤 유지, Mermaid는 400ms 디바운스), `scrollToLine(line)` 원문 줄(0부터, frontmatter 포함)로 즉시 스크롤,
+    `setPages(pages, aliases?)` 없는 위키링크 목록 갱신. 블록 요소에는 `data-source-line`이 붙는다
+  - 준비되면 `LeafRender.ready = true`, `webkit.messageHandlers.leafPreviewReady.postMessage(true)`(있으면), `document`에 `leaf-ready` 이벤트. 상세는 `design/README.md`
 - 링크 클릭은 앱이 가로채서 앱 내 탐색으로 처리하고, http(s)는 외부 브라우저로 연다
 - 헤딩 id는 `leaf.js`의 `slugify`가 만들며 `[[문서#헤딩]]` 앵커도 같은 함수를 쓴다
 

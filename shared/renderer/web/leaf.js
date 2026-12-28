@@ -16,6 +16,8 @@
       ? document.currentScript.src.replace(/[^/]*$/, '')
       : 'leaf://app/')).replace(/\/?$/, '/');
   const root = document.getElementById('leaf-doc');
+  // 미리보기 모드: 편집기 옆에서 입력마다 LeafRender.update 로 다시 그린다. 문서 안 <script>는 실행하지 않는다.
+  const PREVIEW = LEAF.preview === true;
 
   function escapeHTML(text) {
     return String(text)
@@ -169,6 +171,7 @@
       box.className = `callout callout-${CALLOUT_COLORS[type] || 'blue'}`;
       box.dataset.callout = type;
       if (fold === '+') box.open = true;
+      if (bq.hasAttribute('data-source-line')) box.setAttribute('data-source-line', bq.getAttribute('data-source-line'));
 
       const title = document.createElement(fold ? 'summary' : 'div');
       title.className = 'callout-title';
@@ -196,24 +199,60 @@
     });
   }
 
+  // mermaid는 3MB 이상이라 필요한 문서에서만, 한 번만 불러온다.
+  let mermaidLoading = null;
+  function loadMermaid() {
+    if (!mermaidLoading) {
+      mermaidLoading = new Promise((resolve, reject) => {
+        const script = document.createElement('script');
+        script.src = APP_BASE + 'vendor/mermaid.min.js';
+        script.onload = () => {
+          const forced = document.documentElement.dataset.theme;
+          const dark = forced ? forced === 'dark' : window.matchMedia('(prefers-color-scheme: dark)').matches;
+          window.mermaid.initialize({ startOnLoad: false, theme: dark ? 'dark' : 'default', securityLevel: 'strict' });
+          resolve(window.mermaid);
+        };
+        script.onerror = reject;
+        document.head.appendChild(script);
+      });
+    }
+    return mermaidLoading;
+  }
+
+  // 미리보기에서 입력할 때마다 같은 다이어그램을 다시 그리지 않도록 원문 -> SVG 를 기억한다.
+  const mermaidCache = new Map();
+
+  // 캐시에 있는 다이어그램은 바로 채운다. 그려야 할 게 남았으면 true.
+  function applyMermaidCache(container) {
+    let pending = false;
+    container.querySelectorAll('pre.mermaid:not([data-processed])').forEach(node => {
+      const svg = mermaidCache.get(node.textContent);
+      if (svg !== undefined) { node.innerHTML = svg; node.setAttribute('data-processed', 'true'); }
+      else pending = true;
+    });
+    return pending;
+  }
+
   function renderMermaid(container) {
-    const nodes = container.querySelectorAll('pre.mermaid');
-    if (!nodes.length) return;
-    // mermaid는 3MB 이상이라 필요한 문서에서만 불러온다.
-    const script = document.createElement('script');
-    script.src = APP_BASE + 'vendor/mermaid.min.js';
-    script.onload = () => {
-      const forced = document.documentElement.dataset.theme;
-      const dark = forced ? forced === 'dark' : window.matchMedia('(prefers-color-scheme: dark)').matches;
-      window.mermaid.initialize({ startOnLoad: false, theme: dark ? 'dark' : 'default', securityLevel: 'strict' });
-      window.mermaid.run({ nodes });
-    };
-    document.head.appendChild(script);
+    if (!applyMermaidCache(container)) return;
+    loadMermaid().then(mermaid => {
+      if (!container.isConnected) return;
+      const nodes = Array.from(container.querySelectorAll('pre.mermaid:not([data-processed])'));
+      if (!nodes.length) return;
+      const sources = nodes.map(n => n.textContent);
+      return mermaid.run({ nodes }).catch(() => {}).then(() => {
+        nodes.forEach((n, i) => {
+          if (n.isConnected && n.querySelector('svg')) mermaidCache.set(sources[i], n.innerHTML);
+        });
+      });
+    }).catch(() => {});
   }
 
   // 존재하지 않는 문서로 가는 위키링크에 .missing 을 붙인다.
   // 앱이 볼트의 파일 목록을 LEAF.pages(상대경로 배열, 확장자 포함 가능)로 주거나
   // LEAF.exists(name) -> boolean 함수를 주면 동작하고, 둘 다 없으면 아무것도 하지 않는다.
+  // pages·aliases 로 만든 조회 함수. 미리보기는 입력마다 부르므로 목록이 바뀔 때만 다시 만든다.
+  let existsCache = null;   // { pages, aliases, fn }
   function markMissingLinks(container) {
     // 규칙은 core/README.md 의 "위키링크" 절과 같다 (바꿀 때는 둘을 같이 고친다).
     // 키 = '#헤딩' 제거 -> 앞뒤 공백, 앞쪽 './' '/' 제거 -> NFC -> 소문자.
@@ -224,6 +263,9 @@
     };
     const isMarkdown = p => /\.(md|markdown)$/i.test(p);
     let exists = typeof LEAF.exists === 'function' ? LEAF.exists : null;
+    if (!exists && existsCache && existsCache.pages === LEAF.pages && existsCache.aliases === LEAF.aliases) {
+      exists = existsCache.fn;
+    }
     if (!exists && (Array.isArray(LEAF.pages) || Array.isArray(LEAF.aliases))) {
       const set = new Set();
       // frontmatter aliases: 접미사·확장자 변형 없이 정규화한 별칭 그대로가 키 (core 규칙)
@@ -240,6 +282,7 @@
       }
       // 조회: 키, 없으면 키 + '.md'
       exists = name => { const k = key(name); return set.has(k) || set.has(k + '.md'); };
+      existsCache = { pages: LEAF.pages, aliases: LEAF.aliases, fn: exists };
     }
     if (!exists) return;
     container.querySelectorAll('a.wikilink[data-page]').forEach(a => {
@@ -286,7 +329,10 @@
 
   // ---------------------------------------------------------------- 렌더링
 
-  function renderMarkdown(source) {
+  // markdown-it 인스턴스는 한 번만 만들어 재사용한다 (미리보기에서 입력마다 render 를 부르기 때문).
+  let mdInstance = null;
+  function markdown() {
+    if (mdInstance) return mdInstance;
     const md = window.markdownit({ html: true, linkify: true, typographer: false, highlight });
     md.use(wikilinkPlugin);
     md.use(markPlugin);
@@ -300,22 +346,66 @@
       });
     }
 
+    // 원문 줄 번호(0부터, frontmatter 포함)를 블록 요소의 data-source-line 에 단다. scrollToLine 이 쓴다.
+    // env.lineOffset = 본문 앞 frontmatter 줄 수.
+    md.core.ruler.push('leaf_source_line', state => {
+      const offset = (state.env && state.env.lineOffset) || 0;
+      for (const token of state.tokens) {
+        if (token.map && token.nesting !== -1 && token.type !== 'inline') {
+          token.attrSet('data-source-line', String(token.map[0] + offset));
+        }
+      }
+    });
+
     const defaultFence = md.renderer.rules.fence;
     md.renderer.rules.fence = function (tokens, idx, options, env, self) {
-      const lang = tokens[idx].info.trim().split(/\s+/)[0];
-      if (lang === 'mermaid') return `<pre class="mermaid">${escapeHTML(tokens[idx].content)}</pre>`;
-      return defaultFence(tokens, idx, options, env, self);
+      const token = tokens[idx];
+      const lang = token.info.trim().split(/\s+/)[0];
+      const line = token.attrGet('data-source-line');
+      const lineAttr = line !== null ? ` data-source-line="${line}"` : '';
+      if (lang === 'mermaid') return `<pre class="mermaid"${lineAttr}>${escapeHTML(token.content)}</pre>`;
+      // 기본 fence 는 attrs 를 <code> 에 단다. 바깥 <pre> 에도 붙여 블록 단위로 찾을 수 있게 한다.
+      return defaultFence(tokens, idx, options, env, self).replace(/^<pre>/, `<pre${lineAttr}>`);
     };
 
+    // html_block 은 attrs 를 렌더링하지 않으므로 최상위에 한해 앞에 숨은 표식을 둔다.
+    // (callout·목록 안에는 넣지 않는다: :first-child 같은 선택자에 끼어들지 않도록)
+    const defaultHtmlBlock = md.renderer.rules.html_block;
+    md.renderer.rules.html_block = function (tokens, idx, options, env, self) {
+      const line = tokens[idx].attrGet('data-source-line');
+      const html = defaultHtmlBlock(tokens, idx, options, env, self);
+      return line !== null && tokens[idx].level === 0 ? `<leaf-line data-source-line="${line}" hidden></leaf-line>` + html : html;
+    };
+
+    mdInstance = md;
+    return md;
+  }
+
+  function countLines(text) {
+    let n = 0;
+    for (let i = 0; i < text.length; i++) if (text.charCodeAt(i) === 10) n++;
+    return n;
+  }
+
+  function renderMarkdown(source) {
+    const md = markdown();
     const { frontmatter, body } = splitFrontmatter(source);
-    root.innerHTML = (frontmatter ? renderFrontmatter(frontmatter) : '') + md.render(body);
+    // body 앞(frontmatter 와 닫는 ---)의 줄 수. body 는 그 다음 줄에서 시작한다.
+    const lineOffset = countLines(source.slice(0, source.length - body.length));
+    const fm = frontmatter ? renderFrontmatter(frontmatter).replace(/^<(table|pre) /, '<$1 data-source-line="0" ') : '';
+    root.innerHTML = fm + md.render(body, { lineOffset });
     root.querySelectorAll('pre > code').forEach(code => code.classList.add('hljs'));
 
     renderCallouts(root);
     assignHeadingIds(root);
     markMissingLinks(root);
-    renderMermaid(root);
-    activateScripts(root);
+    // mermaid 는 호출한 쪽이 그린다 (처음엔 바로, update 는 디바운스).
+    if (PREVIEW) {
+      // 미리보기는 입력마다 다시 그리므로 문서 안 스크립트를 실행하지 않는다 (나머지 HTML 은 그대로).
+      root.querySelectorAll('script').forEach(s => s.remove());
+    } else {
+      activateScripts(root);
+    }
   }
 
   function renderCode(source, lang) {
@@ -324,14 +414,80 @@
     root.innerHTML = `<pre><code class="hljs">${highlighted}</code></pre>`;
   }
 
+  function renderError(error, source) {
+    root.innerHTML = `<div class="callout callout-red"><div class="callout-title">렌더링 오류</div>` +
+      `<div class="callout-body"><pre>${escapeHTML(error && error.stack || error)}</pre></div></div>` +
+      `<pre>${escapeHTML(source)}</pre>`;
+  }
+
   try {
     if (LEAF.mode === 'code') renderCode(LEAF.source, LEAF.language);
     else renderMarkdown(LEAF.source);
   } catch (error) {
-    root.innerHTML = `<div class="callout callout-red"><div class="callout-title">렌더링 오류</div>` +
-      `<div class="callout-body"><pre>${escapeHTML(error && error.stack || error)}</pre></div></div>` +
-      `<pre>${escapeHTML(LEAF.source)}</pre>`;
+    renderError(error, LEAF.source);
   }
+  if (LEAF.mode !== 'code') renderMermaid(root);
   scrollToHash();
   window.addEventListener('hashchange', scrollToHash);
+
+  // ---------------------------------------------------------------- 앱용 API (window.LeafRender)
+  // 미리보기(LEAF.preview === true)에서 앱이 페이지를 다시 로드하지 않고 렌더링만 갱신할 때 쓴다.
+  // 일반 보기에서도 존재하며 동작한다.
+
+  const scroller = () => document.scrollingElement || document.documentElement;
+  let mermaidTimer = null;
+
+  const LeafRender = window.LeafRender || {};
+  LeafRender.update = function (source) {
+    source = source == null ? '' : String(source);
+    LEAF.source = source;
+    const el = scroller();
+    const top = el.scrollTop, left = el.scrollLeft;
+    try {
+      if (LEAF.mode === 'code') renderCode(source, LEAF.language);
+      else renderMarkdown(source);
+    } catch (error) {
+      renderError(error, source);
+    }
+    el.scrollTop = top;
+    el.scrollLeft = left;
+    if (LEAF.mode !== 'code') {
+      // 캐시에 있는 다이어그램은 바로 채우고, 새로 그릴 것만 마지막 입력 후 400ms 뒤에 그린다.
+      clearTimeout(mermaidTimer);
+      if (applyMermaidCache(root)) mermaidTimer = setTimeout(() => renderMermaid(root), 400);
+    }
+  };
+
+  // 원문 줄 번호(0부터, frontmatter 포함)에 해당하는 블록이 보이게 즉시 스크롤한다.
+  // 그 줄에서 시작하는 블록이 없으면 그 줄 이전에서 가장 가까운 블록으로 간다.
+  LeafRender.scrollToLine = function (line) {
+    line = Number(line) || 0;
+    let best = null, bestLine = -1;
+    for (const el of root.querySelectorAll('[data-source-line]')) {
+      const n = Number(el.getAttribute('data-source-line'));
+      if (n <= line && n > bestLine) { best = el; bestLine = n; }   // 같은 줄이면 먼저 나온(바깥) 요소
+    }
+    const el = scroller();
+    if (!best || bestLine === 0) { el.scrollTop = 0; return; }   // 첫 블록·frontmatter 는 맨 위
+    if (best.hidden) best = best.nextElementSibling || best.parentElement;   // html_block 표식
+    if (!best) return;
+    // scrollIntoView 의 behavior 는 CSS scroll-behavior 영향을 받으므로 직접 계산해 즉시 옮긴다.
+    const margin = 16;
+    el.scrollTop = Math.max(0, el.scrollTop + best.getBoundingClientRect().top - margin);
+  };
+
+  // 없는 위키링크 판정용 목록 갱신. LEAF.pages 와 같은 형식이며, 즉시 현재 문서에 다시 적용한다.
+  LeafRender.setPages = function (pages, aliases) {
+    LEAF.pages = Array.isArray(pages) ? pages : [];
+    if (Array.isArray(aliases)) LEAF.aliases = aliases;
+    markMissingLinks(root);
+  };
+
+  LeafRender.ready = true;
+  window.LeafRender = LeafRender;
+  try {
+    const handler = window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.leafPreviewReady;
+    if (handler) handler.postMessage(true);
+  } catch (_) {}
+  document.dispatchEvent(new Event('leaf-ready'));
 })();
