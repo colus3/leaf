@@ -6,6 +6,8 @@ description = "Leaf 핵심 라이브러리: 볼트 스캔, 위키링크, 검색,
 
 [dependencies]
 unicode-normalization = "0.1"
+# 내보내기 slug: 렌더러(leaf.js) slugify 의 \p{L}\p{N} 과 같은 일반 범주 판정
+unicode-general-category = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 git2 = { version = "0.20", default-features = false, features = ["https", "vendored-libgit2", "vendored-openssl"] }

@@ -151,6 +151,88 @@ folder_name(name) -> Result<String>
 - 사이드바 "새 문서": `suggest_document_name(폴더)` 를 입력 칸 기본값으로 → `create_document(폴더, 입력)` → `refresh()` → 새 경로를 열고 편집 모드.
 - 없는 위키링크 `[[a/b]]`: 마지막 `/` 앞은 링크한 문서 폴더 기준 `dir_rel`, 뒤는 `name`. 폴더가 없으면 `invalid_path` 이므로 필요하면 앱이 먼저 `create_folder` 로 만든다.
 
+## md 로 내보내기 `vault::export_markdown` / `write_markdown_export` (core · iOS 공통) — 2026-12-28
+
+문서 하나를 다른 앱(GitHub, VS Code, Typora 등)에서도 깨지지 않는 표준 markdown 으로 바꾼다. **원본은 바꾸지 않는다.**
+구현 `src/vault/export.rs`, 테스트 `tests/export.rs`, CLI `leaf export`.
+
+```rust
+export_markdown(vault: &Vault, rel_path) -> Result<ExportedMarkdown>        // 파일은 쓰지 않음. asset 폴더 이름은 원본 stem 기준
+write_markdown_export(vault: &Vault, rel_path, dest_md: &Path) -> Result<ExportedMarkdown>
+ExportedMarkdown { text: String, assets: Vec<ExportAsset { source, target }> }  // serde Serialize
+slugify(text) -> String                                                       // 렌더러 slugify 포팅
+```
+
+- `<stem>` = 내보낸 파일 이름에서 마지막 확장자를 뗀 것. `export_markdown` 은 원본 문서 이름, `write_markdown_export` 는 `dest_md` 이름.
+  asset 은 `<stem>_files/<파일명>` (`target` 은 내보낸 md 기준 상대경로, `/` 구분). `assets` 는 처음 나온 순서, 같은 원본은 한 번만.
+- `write_markdown_export`: `dest_md` 에 `text` 를 쓰고 asset 을 `dest_md` 옆으로 복사. 없는 상위 폴더는 만들고, 있는 파일은 **덮어쓴다**(확인은 호출자).
+  asset 이 없으면 `_files` 폴더를 만들지 않는다. 복사 대상이 원본과 같은 파일이면 건너뛴다. 오래된 `_files` 안 파일은 지우지 않는다.
+- 거절 (`invalid_path`, 아무것도 쓰지 않음): markdown 이 아닌 문서, 없는 문서, 볼트 밖 경로, `dest_md` 가 원본 문서 자신(같은 파일), 이름 없는 `dest_md`.
+
+### 그대로 두는 곳
+
+- frontmatter (문서 맨 앞 `---` 줄부터 다음 `---` 줄까지. BOM 허용). 코드 블록(``` / ~~~)·인라인 코드 안 (링크 해석 규칙 8번과 같은 판정).
+- callout(`> [!note]`), 일반 markdown 링크 `[x](경로)`(문서·파일 모두), 외부 URL 이미지, 못 찾은 일반 이미지.
+
+### 위키링크 `[[대상]]`, `[[대상|라벨]]`, `[[대상#헤딩]]`, `[[대상#헤딩|라벨]]`
+
+`라벨`·`헤딩` 은 앞뒤 공백을 자르고, 빈 값은 없는 것으로 본다. 대상은 위 "링크 해석 규칙"(별칭 포함)으로 찾는다.
+
+| 경우 | 결과 |
+|---|---|
+| 찾음 | `[라벨](<상대경로#slug>)` (`#slug` 는 헤딩이 있을 때만) |
+| 찾음, 라벨 없음 | 라벨 = 표시 이름. 헤딩이 있으면 `표시 이름 › 헤딩` (U+203A, 렌더러와 같음) |
+| 대상이 내보내는 문서 자신이고 헤딩 있음 | `[라벨](#slug)` |
+| `[[#헤딩]]`, `[[#헤딩\|라벨]]` | `[헤딩](#slug)`, `[라벨](#slug)` |
+| 못 찾음 | 링크 없이 텍스트만: 라벨, 없으면 `대상 › 헤딩`, 헤딩도 없으면 `대상` (대상은 쓴 그대로) |
+
+- 표시 이름: 찾은 파일 경로의 마지막 이름. markdown(`.md`·`.markdown`)이면 확장자를 뗀다 (`report.html` 은 그대로).
+- 상대경로: 내보내는 문서의 **볼트 안 폴더** 기준 (`wiki/a.md` → `wiki/concepts/b.md` 는 `concepts/b.md`, `index.md` 는 `../index.md`).
+  내보낸 파일을 볼트의 같은 자리에 두면 동작한다. 항상 `<...>` 형식으로 쓴다.
+- 링크 텍스트·이미지 alt 의 `\` `[` `]` 는 앞에 `\` 를 붙인다.
+
+### 임베드 `![[파일]]`, `![[파일|80]]`, `![[파일|80x60]]`, `![[파일|설명]]`
+
+크기: `|` 뒤가 숫자만이면 너비, `숫자x숫자` 면 너비·높이. 그 밖은 설명(라벨).
+
+| 대상 | 결과 |
+|---|---|
+| 이미지 (`png jpg jpeg gif svg webp avif heic bmp ico`, 대소문자 무시), 크기 없음 | asset 추가, `![설명](<stem_files/파일명>)`. 설명이 없으면 쓴 대상 그대로(렌더러 alt 와 같음) |
+| 이미지, 크기 있음 | asset 추가, `<img src="stem_files/파일명" width="80">`, 높이가 있으면 ` height="60"` 도 |
+| markdown 문서 | 위 위키링크와 똑같이 링크로 (크기 라벨은 무시) |
+| 그 밖의 파일 (PDF, HTML 등) | asset 추가, `[설명](<stem_files/파일명>)`. 설명이 없거나 크기면 원본 파일명 |
+| 못 찾음 | 텍스트만: 설명, 없거나 크기면 쓴 대상 그대로 |
+
+### 일반 이미지 `![alt](경로 "제목")`, `<img src="경로">`
+
+- 경로를 "상대 markdown 링크" 규칙(`Vault::resolve_relative_link`: `/` 시작은 볼트 루트, 퍼센트 디코딩, `#`·`?` 제거)으로 해석해서
+  볼트 안의 **markdown 이 아닌** 파일이면 asset 으로 넣고 경로만 바꾼다. 외부 URL(`://`)·못 찾은 경로는 그대로.
+- `![...](...)`: 대상(`<...>` 형식이면 꺾쇠 포함)을 `<stem_files/파일명>` 으로. alt·제목은 그대로. `![[` 는 임베드라 여기서 제외. `\![` 도 제외.
+- `<img ...>`: 태그 이름 대소문자 무시, 공백 뒤의 `src` 속성 하나(`"`, `'`, 따옴표 없음)의 값만 `stem_files/파일명` 으로. 다른 속성·따옴표는 그대로.
+
+### 경로 인코딩
+
+- markdown `<...>` 안: `%` `#` `?` `<` `>` 만 `%XX` (공백·한글은 그대로). 헤딩 앵커 `#slug` 는 그대로 붙인다.
+- HTML `src="..."` 안: 위에 더해 공백 `"` `'` `&` 도 `%XX`.
+
+### asset 파일명 충돌
+
+같은 원본은 같은 이름. 다른 원본이 같은 이름(NFC+소문자 비교, 대소문자만 다른 것 포함)이면 확장자 앞에 `-2`, `-3` … 을 붙인다
+(`a/img.png` → `img.png`, `b/img.png` → `img-2.png`, `c/IMG.png` → `IMG-3.png`). 번호는 처음 나온 순서. 확장자가 없거나 `.` 으로 시작하는 이름은 끝에 붙인다.
+
+### slug (`slugify`, `shared/renderer/web/leaf.js` 와 같아야 한다)
+
+1. 앞뒤의 JavaScript `\s` 문자를 자른다: `\t \n \v \f \r`, 공백, U+00A0, U+1680, U+2000–U+200A, U+2028, U+2029, U+202F, U+205F, U+3000, U+FEFF.
+2. 유니코드 소문자로 (끝 시그마 `ς` 포함, JS `toLowerCase` 와 같음).
+3. 위 공백 문자 연속을 `-` 하나로.
+4. 일반 범주 L(Lu Ll Lt Lm Lo)·N(Nd Nl No) 문자와 `-`, `_` 만 남긴다 (결합 문자 Mn·Mc 는 빠진다: `İ` → `i`, `नमस्ते` → `नमसत`).
+
+예: `셀프 어텐션 (Self-Attention)` → `셀프-어텐션-self-attention`, `C++ & Rust!` → `c--rust`, `이모지 🍃 끝` → `이모지--끝`.
+
+### 줄 처리
+
+줄은 `\n` 으로 나누고 다시 `\n` 으로 붙인다(`\r\n` 은 그대로 남는다). 같은 줄에서 바꿀 구간이 겹치면 앞의 것만 쓴다.
+
 ## core와 iOS의 남은 차이 (의도된 것)
 
 - 검색: core는 줄 단위 결과 + 파일명 매칭, iOS는 파일당 하나 + 매칭 횟수 + 발음 부호 무시. UI 용도가 달라 통일하지 않는다.

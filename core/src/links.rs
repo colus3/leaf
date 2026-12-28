@@ -44,6 +44,8 @@ pub(crate) struct Span {
 /// 위키링크와 그 대상 이름의 위치 (링크 갱신용)
 pub(crate) struct WikiSpan {
     pub span: Span,
+    /// `[[...]]` 전체 구간 (임베드면 앞의 `!` 포함). 내보내기에서 링크를 통째로 바꿀 때 쓴다.
+    pub full: Span,
     pub link: WikiLink,
 }
 
@@ -73,7 +75,7 @@ fn mask_inline_code(line: &str) -> String {
 }
 
 /// 코드 블록 밖의 줄만 (줄 번호, 인라인 코드를 가린 줄)로 돌려준다.
-fn text_lines(text: &str) -> Vec<(u32, String)> {
+pub(crate) fn text_lines(text: &str) -> Vec<(u32, String)> {
     let mut out = Vec::new();
     let mut fence: Option<char> = None;
     for (i, line) in text.lines().enumerate() {
@@ -168,7 +170,8 @@ fn parse_line(line: &str, no: u32, out: &mut Vec<WikiSpan>) {
                             let lead = name.len() - name.trim_start().len();
                             let s = start + lead;
                             let span = Span { line: no as usize - 1, start: s, end: s + name.trim().len() };
-                            out.push(WikiSpan { span, link });
+                            let full = Span { line: no as usize - 1, start: if embed { i - 1 } else { i }, end: start + len + 2 };
+                            out.push(WikiSpan { span, full, link });
                         }
                         i = start + len + 2;
                     }

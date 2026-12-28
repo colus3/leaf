@@ -31,6 +31,7 @@ leaf ls [경로] | read <문서> | search <질의> | links <문서> | mcp
 leaf new [--dir 폴더] [--edit] <경로 또는 이름>   # 새 md 문서, 만든 경로 출력 (core vault::create_document). 이름만 주면 현재 폴더(볼트 안이면) 또는 루트
 leaf mkdir <경로>                   # 새 폴더 (core vault::create_folder). 상위 폴더는 이미 있어야 한다
 leaf mv [--no-link-update] [--dry-run] <경로> <대상폴더>   # 이동 + 링크 갱신 (core vault::move_entry). 루트는 . 또는 /
+leaf export <문서> [-o <경로.md|폴더|->]   # 표준 markdown 으로 내보내기 (core vault::write_markdown_export). 기본: 현재 폴더에 <이름>.md
 leaf status                         # 브랜치, 원격, ahead/behind(마지막 fetch 기준), 변경 파일
 leaf commit -m 메시지 [경로...]     # 경로(폴더면 그 아래 전부)만, 없으면 전부. core git::commit_paths
 leaf sync [-m 메시지]               # commit → pull → push (core git::sync)
@@ -47,9 +48,11 @@ leaf connect … | connections | disconnect … | repo list|add …
   (`LESS` 가 없으면 `FRX`: 한 화면이면 바로 끝남). 파이프면 원문 그대로. `--raw`, `--no-pager`, `NO_COLOR` 지원.
 - `leaf new`: 이름 규칙·거절·중복은 core/README "새 문서". `.md`·`.markdown` 이 아니면 `.md` 를 붙인다. `--edit` 는 `$VISUAL` > `$EDITOR` 로 연다
   (`sh -c` 로 실행해 `EDITOR="code -w"` 도 된다). 표준 입출력이 터미널이 아니거나 편집기가 없으면 stderr 에 알리고 열지 않는다. 커밋은 하지 않는다.
+- `leaf export`: 변환 규칙은 core/README "md 로 내보내기". 첨부(이미지·PDF 등)는 `<저장 이름>_files/` 로 복사, 이미 있으면 덮어쓴다.
+  `-o -` 는 본문만 표준 출력으로(첨부가 있으면 stderr 에 경고). 원본 문서 자신에 쓰려 하면 거절. HTML·PDF 내보내기는 CLI 에 없다.
 - 커밋 작성자: `LEAF_AUTHOR_NAME`/`LEAF_AUTHOR_EMAIL` > `leaf config author` > 저장소 `.git/config` 의 user.name/email > `Leaf <leaf@localhost>`
   (전역 `~/.gitconfig` 는 읽지 않는다).
-- 테스트: `cli/tests/new.rs`(new·mkdir·자동완성), `cli/tests/git_cmds.rs`(로컬 bare 원격으로 status·commit·sync·config vault·도움말), `src/update.rs`(버전 비교, 체크섬, tar, 원자적 교체, 권한 없음).
+- 테스트: `cli/tests/new.rs`(new·mkdir·자동완성), `cli/tests/export.rs`(export), `cli/tests/git_cmds.rs`(로컬 bare 원격으로 status·commit·sync·config vault·도움말), `src/update.rs`(버전 비교, 체크섬, tar, 원자적 교체, 권한 없음).
 
 ## git 서비스 연결 (선택 사항)
 

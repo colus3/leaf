@@ -16,6 +16,7 @@ pub const USAGE: &str = "leaf — markdown 볼트를 터미널에서 읽고 git 
   new <경로 또는 이름>     새 문서 (.md 를 붙인다. --dir 폴더, --edit 로 $EDITOR 열기)
   mkdir <경로>             새 폴더
   mv <경로> <대상폴더>     파일·폴더 이동 (깨지는 링크를 고친다)
+  export <문서> [-o 경로]  표준 markdown 으로 내보내기 (위키링크 → 일반 링크, 이미지 복사)
 
 git
   status                   브랜치, 원격, ahead/behind, 변경 파일
@@ -78,6 +79,16 @@ git 커밋은 하지 않는다 (leaf commit 또는 leaf sync 로).
   --dry-run, -n      옮기지 않고 고칠 문서·링크 수만 보여 준다
 대상 폴더에 같은 이름이 있거나, 폴더를 자기 하위로 옮기거나, 볼트 밖·.git 경로면 거절한다.";
 
+pub const EXPORT: &str = "사용법: leaf export <문서> [-o <경로.md|폴더|->]
+문서 하나를 GitHub·VS Code·Typora 등에서도 깨지지 않는 표준 markdown 으로 내보낸다. 원본은 바꾸지 않는다.
+[[위키링크]] 는 [라벨](<상대경로#헤딩>) 로(못 찾으면 텍스트만), ![[이미지]] 와 볼트 안 이미지는 <이름>_files/ 로 복사하고 경로를 바꾼다.
+코드 블록·인라인 코드·frontmatter 는 그대로.
+  leaf export 메모                 현재 폴더에 메모.md (+ 메모_files/)
+  leaf export 메모 -o ~/out/       그 폴더에 메모.md
+  leaf export 메모 -o ~/out/a.md   a.md (+ a_files/)
+  -o, --output <경로>   .md 파일 또는 폴더. `-` 면 표준 출력으로 본문만 (첨부는 복사하지 않음)
+이미 있는 파일은 덮어쓴다. 원본 문서 자신에는 쓰지 않는다. HTML·PDF 내보내기는 앱에서만 된다 (CLI 는 md 만).";
+
 pub const MCP: &str = "사용법: leaf [-C 볼트] mcp
 볼트를 MCP 서버(stdio, JSON-RPC, 읽기 전용)로 제공한다. stdout 은 프로토콜 전용이다.
   claude mcp add leaf -- /절대경로/leaf -C ~/wiki mcp";
@@ -138,7 +149,7 @@ Windows 는 실행 중인 leaf.exe 를 leaf.exe.old 로 비키고 바꾼다. .ol
 pub const COMPLETIONS: &str = "사용법: leaf completions <bash|zsh>
   bash: echo 'eval \"$(leaf completions bash)\"' >> ~/.bashrc
   zsh:  echo 'eval \"$(leaf completions zsh)\"' >> ~/.zshrc
-명령, 옵션, 문서 이름(read·links)을 완성한다.";
+명령, 옵션, 문서 이름(read·links·export)을 완성한다.";
 
 /// 명령 이름 → 도움말
 pub fn for_command(cmd: &str) -> Option<&'static str> {
@@ -150,6 +161,7 @@ pub fn for_command(cmd: &str) -> Option<&'static str> {
         "new" => NEW,
         "mkdir" => MKDIR,
         "mv" => MV,
+        "export" => EXPORT,
         "mcp" => MCP,
         "status" | "st" => STATUS,
         "commit" => COMMIT,
@@ -168,7 +180,7 @@ pub fn for_command(cmd: &str) -> Option<&'static str> {
     })
 }
 
-pub const COMMANDS: &str = "ls read search links new mkdir mv status commit sync pull push mcp connect connections disconnect repo config update completions help";
+pub const COMMANDS: &str = "ls read search links new mkdir mv export status commit sync pull push mcp connect connections disconnect repo config update completions help";
 
 pub fn completions(shell: &str) -> Result<String, String> {
     match shell {
@@ -214,6 +226,15 @@ _leaf() {
         mv)
             local IFS=$'\n'
             COMPREPLY=( $(compgen -W "$(leaf "${vault[@]}" __complete paths 2>/dev/null) --no-link-update --dry-run" -- "$cur") )
+            ;;
+        export)
+            if [[ "$prev" == "-o" || "$prev" == "--output" ]]; then
+                compopt -o filenames 2>/dev/null
+                COMPREPLY=( $(compgen -f -- "$cur") )
+            else
+                local IFS=$'\n'
+                COMPREPLY=( $(compgen -W "$(leaf "${vault[@]}" __complete docs 2>/dev/null) -o" -- "$cur") )
+            fi
             ;;
         ls|commit)
             if [[ "$prev" == "-m" ]]; then return; fi
@@ -278,6 +299,14 @@ _leaf() {
         mv)
             items=("${(@f)$(leaf $vault __complete paths 2>/dev/null)}")
             compadd -- $items --no-link-update --dry-run
+            ;;
+        export)
+            if [[ "${words[CURRENT-1]}" == (-o|--output) ]]; then
+                _files
+            else
+                items=("${(@f)$(leaf $vault __complete docs 2>/dev/null)}")
+                compadd -- $items -o
+            fi
             ;;
         ls|commit)
             [[ "${words[CURRENT-1]}" == "-m" ]] && return

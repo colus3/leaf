@@ -100,7 +100,7 @@ fn run(mut args: Vec<String>) -> Result<Option<String>, Fail> {
 }
 
 fn vault_command(cmd: &str, rest: &[String], root: &str) -> Result<(), Fail> {
-    let known = ["ls", "read", "search", "links", "new", "mkdir", "mv", "mcp", "status", "st", "commit", "sync", "pull", "push", "__complete"];
+    let known = ["ls", "read", "search", "links", "new", "mkdir", "mv", "export", "mcp", "status", "st", "commit", "sync", "pull", "push", "__complete"];
     if !known.contains(&cmd) {
         return Err(format!("알 수 없는 명령: {cmd}. 전체 명령은 leaf help").into());
     }
@@ -144,6 +144,7 @@ fn vault_command(cmd: &str, rest: &[String], root: &str) -> Result<(), Fail> {
         "new" => new_document(&dir, rest)?,
         "mkdir" => mkdir(&dir, rest)?,
         "mv" => mv(&dir, rest)?,
+        "export" => export(&vault, rest, &doc)?,
         "mcp" => {
             // stdout 은 MCP 프로토콜 전용. 로그는 stderr 로만 쓴다.
             eprintln!("leaf mcp: 볼트 {} 제공 (stdio, 읽기 전용)", vault.root().display());
@@ -320,6 +321,49 @@ fn mv(dir: &Path, args: &[String]) -> Result<(), String> {
         for c in &res.changed_files {
             println!("  {} ({})", c.path, c.links);
         }
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------- export
+
+/// `leaf export <문서> [-o <경로.md|폴더|->]`
+fn export(vault: &Vault, args: &[String], doc: &dyn Fn(&str) -> Result<String, String>) -> Result<(), String> {
+    let mut out: Option<String> = None;
+    let mut pos = Vec::new();
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "-o" | "--output" => out = Some(it.next().ok_or_else(|| format!("-o 뒤에 경로가 필요합니다\n{}", help::EXPORT))?.clone()),
+            s if s.starts_with("--output=") => out = Some(s["--output=".len()..].to_string()),
+            s if s.starts_with('-') && s.len() > 1 => return Err(format!("알 수 없는 옵션: {s}\n{}", help::EXPORT)),
+            s => pos.push(s),
+        }
+    }
+    let [name] = pos[..] else { return Err(help::EXPORT.into()) };
+    let rel = doc(name)?;
+    let stem = Path::new(&rel).file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+    if out.as_deref() == Some("-") {
+        let res = leaf_core::vault::export_markdown(vault, &rel).map_err(|e| e.message)?;
+        print!("{}", res.text);
+        if !res.assets.is_empty() {
+            eprintln!("경고: 표준 출력에는 첨부 파일 {}개를 복사하지 않았습니다 (-o <경로.md> 로 저장하면 함께 복사)", res.assets.len());
+        }
+        return Ok(());
+    }
+    let dest = match out {
+        None => PathBuf::from(format!("{stem}.md")),
+        Some(o) if o.ends_with(['/', '\\']) || Path::new(&o).is_dir() => Path::new(&o).join(format!("{stem}.md")),
+        Some(o) => PathBuf::from(o),
+    };
+    let res = leaf_core::vault::write_markdown_export(vault, &rel, &dest).map_err(|e| e.message)?;
+    println!("내보냄  {rel} → {}", dest.display());
+    if res.assets.is_empty() {
+        println!("첨부  없음");
+    } else {
+        let dir = res.assets[0].target.split('/').next().unwrap_or("");
+        let shown = dest.parent().filter(|p| !p.as_os_str().is_empty()).map(|p| p.join(dir)).unwrap_or_else(|| PathBuf::from(dir));
+        println!("첨부  {}개 → {}", res.assets.len(), shown.display());
     }
     Ok(())
 }
