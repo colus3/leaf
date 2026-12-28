@@ -81,6 +81,9 @@ details > summary { cursor: pointer; }
 /* 열린 위키링크가 아직 없는 문서를 가리키면 앱이 .missing 을 붙일 수 있다 */
 a.wikilink.missing { color: var(--muted); background: none; text-decoration: underline dotted; }
 a.wikilink { background: var(--accent-soft); border-radius: 4px; padding: 0 3px; }
+/* 내보낸 HTML: 볼트 안 링크는 href 를 없애고 모양만 남긴다 (LeafRender.exportHTML) */
+span.wikilink { color: var(--accent); background: var(--accent-soft); border-radius: 4px; padding: 0 3px; }
+span.leaf-link { color: var(--accent); }
 
 img, video { max-width: 100%; height: auto; border-radius: 6px; vertical-align: middle; }
 /* ![[이미지]] 임베드: 기본은 블록(글줄 높이를 밀어 올리지 않게), 작은 아이콘만 인라인 */
@@ -100,6 +103,15 @@ pre { background: var(--code-bg); padding: 14px 16px; border-radius: 8px; overfl
 pre, pre code { word-spacing: normal; letter-spacing: normal; font-variant-ligatures: none; }
 pre code, pre code.hljs { background: none; padding: 0; font-size: 0.85em; }
 pre.mermaid { background: none; text-align: center; }
+/* 내보낸 HTML 의 Mermaid 는 라이트·다크 두 벌. 테마에 맞는 쪽만 보인다 (인쇄는 라이트) */
+.leaf-mermaid-light { display: block; }
+.leaf-mermaid-dark { display: none; }
+@media screen and (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) .leaf-mermaid-light { display: none; }
+  :root:not([data-theme="light"]) .leaf-mermaid-dark { display: block; }
+}
+:root[data-theme="dark"] .leaf-mermaid-light { display: none; }
+:root[data-theme="dark"] .leaf-mermaid-dark { display: block; }
 
 table { border-collapse: collapse; display: block; overflow-x: auto; max-width: 100%; }
 th, td { border: 1px solid var(--border); padding: 6px 12px; text-align: left; vertical-align: top; }
@@ -135,3 +147,42 @@ section.eqno > eqn { flex: 1; }
 /* 코드 파일 보기 */
 .leaf-code { max-width: none; padding: 16px; }
 .leaf-code pre { margin: 0; min-height: calc(100vh - 32px); }
+
+/* 인쇄·PDF: 다크 설정과 상관없이 밝게, 화면용 여백·스크롤 제거, 블록이 페이지 경계에서 잘리지 않게 */
+@media print {
+  :root:root:root {
+    --bg: #ffffff;
+    --fg: #1b1e19;
+    --muted: #5c6358;
+    --border: #d9d7cd;
+    --surface: #f1efe7;
+    --accent: #23683b;
+    --accent-soft: rgba(47, 125, 74, 0.10);
+    --code-bg: #f3f1ea;
+    --mark: rgba(240, 200, 60, 0.38);
+    color-scheme: light;
+  }
+  @page { margin: 16mm 15mm 18mm; }
+  html, body { background: #fff; }
+  body { font-size: 10.5pt; line-height: 1.65; -webkit-print-color-adjust: exact; print-color-adjust: exact; }
+  .leaf-doc, .leaf-code { max-width: none; margin: 0; padding: 0; }
+  h1, h2, h3, h4, h5, h6 { break-after: avoid; page-break-after: avoid; break-inside: avoid; }
+  h1 { margin-top: 0; }
+  p, li { orphans: 3; widows: 3; }
+  pre, blockquote, .callout, figure, img, svg, video, .katex-display, pre.mermaid, tr, table.leaf-frontmatter {
+    break-inside: avoid; page-break-inside: avoid;
+  }
+  /* 화면에서는 가로 스크롤되는 것들을 펼친다 (인쇄에서는 스크롤이 없어 잘린다) */
+  pre { white-space: pre-wrap; overflow: visible; overflow-wrap: anywhere; }
+  pre code, pre code.hljs { white-space: inherit; }
+  table { display: table; overflow: visible; width: auto; }
+  thead { display: table-header-group; }
+  .katex-display { overflow: visible; }
+  img, svg, video { max-height: 92vh; }
+  .leaf-code pre { min-height: 0; }
+  a { color: var(--accent); text-decoration: underline; text-decoration-thickness: 0.06em; text-underline-offset: 0.15em; }
+  a.wikilink, span.wikilink { text-decoration: none; }
+  a.footnote-ref, .footnote-backref { text-decoration: none; }
+  .leaf-mermaid-light { display: block !important; }
+  .leaf-mermaid-dark { display: none !important; }
+}

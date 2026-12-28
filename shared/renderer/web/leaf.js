@@ -207,9 +207,7 @@
         const script = document.createElement('script');
         script.src = APP_BASE + 'vendor/mermaid.min.js';
         script.onload = () => {
-          const forced = document.documentElement.dataset.theme;
-          const dark = forced ? forced === 'dark' : window.matchMedia('(prefers-color-scheme: dark)').matches;
-          window.mermaid.initialize({ startOnLoad: false, theme: dark ? 'dark' : 'default', securityLevel: 'strict' });
+          window.mermaid.initialize({ startOnLoad: false, theme: liveMermaidTheme(), securityLevel: 'strict' });
           resolve(window.mermaid);
         };
         script.onerror = reject;
@@ -219,27 +217,82 @@
     return mermaidLoading;
   }
 
+  // 화면 다이어그램의 테마 ('dark' | 'default'). loadMermaid 의 initialize 와 같은 규칙.
+  function liveMermaidTheme() {
+    const forced = document.documentElement.dataset.theme;
+    const dark = forced ? forced === 'dark' : window.matchMedia('(prefers-color-scheme: dark)').matches;
+    return dark ? 'dark' : 'default';
+  }
+
+  // 지정한 테마로 다이어그램 하나를 SVG 문자열로 그린다 (인쇄용 밝은 판, 내보내기용 라이트/다크 두 벌).
+  // 전역 initialize 를 바꾸지 않도록 원문 앞에 init 지시문을 넣는다. 문서가 직접 쓴 지시문은 뒤에 와서 우선한다.
+  const mermaidThemed = new Map();
+  let mermaidSeq = 0;
+  function mermaidSvg(source, theme) {
+    const key = theme + '\u0000' + source;
+    if (!mermaidThemed.has(key)) {
+      const directive = `%%{init: {"theme": "${theme}"}}%%\n`;
+      const fm = /^\s*---\r?\n[\s\S]*?\r?\n---[ \t]*\r?\n/.exec(source);   // mermaid frontmatter 는 맨 앞이어야 한다
+      const text = fm ? fm[0] + directive + source.slice(fm[0].length) : directive + source;
+      mermaidThemed.set(key, loadMermaid()
+        .then(mermaid => {
+          const id = `leaf-mermaid-${theme}-${++mermaidSeq}`;
+          return mermaid.render(id, text).then(r => uniqueSvgIds(r.svg, id));
+        })
+        .catch(() => { mermaidThemed.delete(key); return null; }));
+    }
+    return mermaidThemed.get(key);
+  }
+
+  // mermaid 는 화살표 marker 등에 'arrowhead' 같은 고정 id 를 쓴다. 한 문서에 SVG 가 여러 개면(라이트·다크 두 벌)
+  // url(#arrowhead) 가 숨겨진(display:none) 쪽을 가리켜 화살표가 사라지므로 SVG 마다 id 에 접두어를 붙인다.
+  function uniqueSvgIds(svg, prefix) {
+    const ids = new Set();
+    svg.replace(/\sid="([^"]+)"/g, (_, id) => { ids.add(id); return _; });
+    for (const id of ids) {
+      if (id.startsWith(prefix)) continue;
+      const esc = id.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      const renamed = `${prefix}-${id}`;
+      svg = svg.replace(new RegExp(`(\\sid=")${esc}"`, 'g'), `$1${renamed}"`)
+        .replace(new RegExp(`#${esc}(?![\\w-])`, 'g'), `#${renamed}`);   // url(#…), href="#…", CSS 선택자
+    }
+    return svg;
+  }
+
   // 미리보기에서 입력할 때마다 같은 다이어그램을 다시 그리지 않도록 원문 -> SVG 를 기억한다.
   const mermaidCache = new Map();
+  // 그려진 노드 -> 원문. 그린 뒤에는 textContent 가 SVG 가 되므로 따로 기억한다 (인쇄용 다시 그리기).
+  const mermaidSources = new WeakMap();
 
   // 캐시에 있는 다이어그램은 바로 채운다. 그려야 할 게 남았으면 true.
   function applyMermaidCache(container) {
     let pending = false;
     container.querySelectorAll('pre.mermaid:not([data-processed])').forEach(node => {
       const svg = mermaidCache.get(node.textContent);
-      if (svg !== undefined) { node.innerHTML = svg; node.setAttribute('data-processed', 'true'); }
+      if (svg !== undefined) {
+        mermaidSources.set(node, node.textContent);
+        node.innerHTML = svg;
+        node.setAttribute('data-processed', 'true');
+      }
       else pending = true;
     });
     return pending;
   }
 
+  // 그리기 작업을 차례로 이어 붙인다. 인쇄·내보내기는 이 체인이 끝나길 기다린다.
+  let mermaidJob = Promise.resolve();
   function renderMermaid(container) {
-    if (!applyMermaidCache(container)) return;
-    loadMermaid().then(mermaid => {
+    if (!applyMermaidCache(container)) return mermaidJob;
+    mermaidJob = mermaidJob.then(() => drawMermaid(container));
+    return mermaidJob;
+  }
+  function drawMermaid(container) {
+    return loadMermaid().then(mermaid => {
       if (!container.isConnected) return;
       const nodes = Array.from(container.querySelectorAll('pre.mermaid:not([data-processed])'));
       if (!nodes.length) return;
       const sources = nodes.map(n => n.textContent);
+      nodes.forEach((n, i) => mermaidSources.set(n, sources[i]));
       return mermaid.run({ nodes }).catch(() => {}).then(() => {
         nodes.forEach((n, i) => {
           if (n.isConnected && n.querySelector('svg')) mermaidCache.set(sources[i], n.innerHTML);
@@ -387,31 +440,35 @@
     return n;
   }
 
-  function renderMarkdown(source) {
+  // target: 그릴 요소(기본 #leaf-doc). scripts: 'run'(실행) | 'remove'(제거) | 'keep'(그대로 둠, 내보내기용)
+  function renderMarkdown(source, target, scripts) {
+    target = target || root;
+    scripts = scripts || (PREVIEW ? 'remove' : 'run');
     const md = markdown();
     const { frontmatter, body } = splitFrontmatter(source);
     // body 앞(frontmatter 와 닫는 ---)의 줄 수. body 는 그 다음 줄에서 시작한다.
     const lineOffset = countLines(source.slice(0, source.length - body.length));
     const fm = frontmatter ? renderFrontmatter(frontmatter).replace(/^<(table|pre) /, '<$1 data-source-line="0" ') : '';
-    root.innerHTML = fm + md.render(body, { lineOffset });
-    root.querySelectorAll('pre > code').forEach(code => code.classList.add('hljs'));
+    target.innerHTML = fm + md.render(body, { lineOffset });
+    target.querySelectorAll('pre > code').forEach(code => code.classList.add('hljs'));
 
-    renderCallouts(root);
-    assignHeadingIds(root);
-    markMissingLinks(root);
+    renderCallouts(target);
+    assignHeadingIds(target);
+    markMissingLinks(target);
     // mermaid 는 호출한 쪽이 그린다 (처음엔 바로, update 는 디바운스).
-    if (PREVIEW) {
+    if (scripts === 'remove') {
       // 미리보기는 입력마다 다시 그리므로 문서 안 스크립트를 실행하지 않는다 (나머지 HTML 은 그대로).
-      root.querySelectorAll('script').forEach(s => s.remove());
-    } else {
-      activateScripts(root);
+      target.querySelectorAll('script').forEach(s => s.remove());
+    } else if (scripts === 'run') {
+      activateScripts(target);
     }
   }
 
-  function renderCode(source, lang) {
+  function renderCode(source, lang, target) {
+    target = target || root;
     const highlighted = highlight(source, lang) || escapeHTML(source);
-    root.classList.add('leaf-code');
-    root.innerHTML = `<pre><code class="hljs">${highlighted}</code></pre>`;
+    target.classList.add('leaf-code');
+    target.innerHTML = `<pre><code class="hljs">${highlighted}</code></pre>`;
   }
 
   function renderError(error, source) {
@@ -481,6 +538,249 @@
     LEAF.pages = Array.isArray(pages) ? pages : [];
     if (Array.isArray(aliases)) LEAF.aliases = aliases;
     markMissingLinks(root);
+  };
+
+  // ---------------------------------------------------------------- 내보내기·인쇄 (exportHTML, print)
+  // exportHTML: 지금 문서를 네트워크 없이 열리는 HTML 파일 하나로 만든다.
+  // print: 지연 렌더(Mermaid·이미지·글꼴)가 끝난 뒤 window.print().
+
+  // 이미지·이미지 이름에서 MIME 을 추정한다 (스킴 핸들러가 octet-stream 을 줄 때, SVG 는 type 이 맞아야 보인다).
+  const MIME_BY_EXT = { png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg', gif: 'image/gif', webp: 'image/webp',
+    svg: 'image/svg+xml', avif: 'image/avif', bmp: 'image/bmp', woff2: 'font/woff2' };
+  function mimeOf(url) {
+    const m = /\.([a-z0-9]+)(?:[?#]|$)/i.exec(decodeURIComponent(String(url)));
+    return m ? MIME_BY_EXT[m[1].toLowerCase()] : undefined;
+  }
+
+  // 번들 파일의 절대 URL (APP_BASE 가 '/app/' 같은 상대경로일 수 있다)
+  const appURL = file => new URL(APP_BASE + file, location.href).href;
+
+  function blobToDataURL(blob) {
+    return new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => resolve(reader.result);
+      reader.onerror = () => reject(reader.error);
+      reader.readAsDataURL(blob);
+    });
+  }
+
+  // 실패하면 null. 이름으로 안 MIME 이 있고 응답 type 이 비었거나 다르면(이미지·글꼴) 그 MIME 으로 바꾼다.
+  function fetchDataURL(url) {
+    return fetch(url).then(r => { if (!r.ok) throw new Error(r.status); return r.blob(); }).then(blob => {
+      const guess = mimeOf(url);
+      if (guess && blob.type.split(';')[0] !== guess) blob = new Blob([blob], { type: guess });
+      return blobToDataURL(blob);
+    }).catch(() => null);
+  }
+
+  // 텍스트(CSS·스크립트). fetch 가 안 되면 이미 로드된 스타일시트의 규칙으로 대신한다.
+  function fetchText(url) {
+    return fetch(url).then(r => { if (!r.ok) throw new Error(r.status); return r.text(); }).catch(() => {
+      for (const sheet of Array.from(document.styleSheets)) {
+        if (sheet.href !== url) continue;
+        try { return Array.from(sheet.cssRules).map(r => r.cssText).join('\n'); } catch (_) {}
+      }
+      return null;
+    });
+  }
+
+  function isInternalURL(raw) {
+    const value = String(raw || '').trim();
+    if (!value || value.startsWith('#')) return false;
+    if (value.startsWith(WIKILINK_BASE)) return true;
+    let url;
+    try { url = new URL(value, location.href); } catch (_) { return false; }
+    if (url.protocol === 'leaf:' || url.protocol === 'file:') return true;
+    if (url.protocol !== 'http:' && url.protocol !== 'https:') return false;   // mailto:, tel:, data: ...
+    return location.origin !== 'null' && url.origin === location.origin;      // 앱 origin(/vault/, /wikilink/, 상대경로)
+  }
+
+  // 같은 문서를 가리키는 절대 URL(…/지금문서.md#x)이면 '#x', 아니면 null
+  function sameDocumentAnchor(raw) {
+    try {
+      const url = new URL(raw, location.href);
+      if (url.hash && url.href.split('#')[0] === location.href.split('#')[0]) return url.hash;
+    } catch (_) {}
+    return null;
+  }
+
+  // 화면에 실제로 쓰인 KaTeX 글꼴 "family|weight|style". 알 수 없으면 null (전부 넣는다).
+  function usedKatexFonts() {
+    if (!document.fonts || typeof document.fonts.forEach !== 'function') return null;
+    const norm = w => ({ normal: '400', bold: '700' }[w] || String(w));
+    const used = new Set();
+    let seen = 0;
+    document.fonts.forEach(face => {
+      const family = String(face.family).replace(/["']/g, '').trim();
+      if (!family.startsWith('KaTeX')) return;
+      seen++;
+      if (face.status === 'loaded') used.add(`${family}|${norm(face.weight)}|${face.style}`);
+    });
+    return seen && used.size ? used : null;
+  }
+
+  // KaTeX CSS 에서 쓰인 글꼴의 woff2 만 data: URL 로 넣는다.
+  async function katexCSS() {
+    const base = appURL('vendor/katex/katex.min.css');
+    const css = await fetchText(base);
+    if (!css) return '';
+    const used = usedKatexFonts();
+    const norm = w => ({ normal: '400', bold: '700' }[w] || w);
+    const faces = css.match(/@font-face\s*\{[^}]*\}/g) || [];
+    const replaced = await Promise.all(faces.map(async face => {
+      const prop = name => ((new RegExp(name + '\\s*:\\s*([^;}]+)')).exec(face) || [])[1] || '';
+      const family = prop('font-family').replace(/["']/g, '').trim();
+      const key = `${family}|${norm(prop('font-weight').trim() || '400')}|${prop('font-style').trim() || 'normal'}`;
+      if (used && !used.has(key)) return '';
+      const woff2 = /url\(\s*["']?([^"')]+\.woff2)["']?\s*\)/.exec(face);
+      if (!woff2) return face;
+      const data = await fetchDataURL(new URL(woff2[1], base).href);
+      return data ? face.replace(/src\s*:[^;}]*/, `src:url(${data}) format("woff2")`) : '';
+    }));
+    let i = 0;
+    return css.replace(/@font-face\s*\{[^}]*\}/g, () => replaced[i++]);
+  }
+
+  // 인쇄·내보내기 전에 지연 렌더가 끝나길 기다린다: Mermaid(디바운스 포함), 글꼴, 이미지(최대 5초).
+  async function settle() {
+    if (LEAF.mode !== 'code') {
+      if (mermaidTimer) { clearTimeout(mermaidTimer); mermaidTimer = null; }
+      await renderMermaid(root);
+    }
+    if (document.fonts && document.fonts.ready) { try { await document.fonts.ready; } catch (_) {} }
+    const images = Array.from(root.querySelectorAll('img')).filter(img => !img.complete);
+    images.forEach(img => { if (img.loading === 'lazy') img.loading = 'eager'; });
+    await Promise.race([
+      Promise.all(images.map(img => new Promise(done => {
+        img.addEventListener('load', done, { once: true });
+        img.addEventListener('error', done, { once: true });
+      }))),
+      new Promise(done => setTimeout(done, 5000)),
+    ]);
+  }
+
+  const DROP_ATTRS = ['data-source-line', 'data-page', 'data-processed'];
+  const LINK_ONLY_ATTRS = /^(href|target|rel|download|ping|hreflang|type|referrerpolicy)$/i;
+
+  async function buildExport(options) {
+    await settle();
+    // 원문을 별도 문서(스크립트·이미지가 동작하지 않는 inert 문서)에 다시 그린다.
+    // 화면 DOM 은 문서 스크립트가 이미 바꿨을 수 있고(내보낸 파일에서 또 실행된다) 미리보기는 스크립트를 지웠기 때문.
+    const doc = document.implementation.createHTMLDocument('');
+    const article = doc.createElement('article');
+    article.className = 'leaf-doc';
+    if (LEAF.mode === 'code') renderCode(LEAF.source, LEAF.language, article);
+    else renderMarkdown(LEAF.source, article, 'keep');
+
+    // 앱 전용 표식 제거
+    article.querySelectorAll('leaf-line').forEach(el => el.remove());
+    for (const name of DROP_ATTRS) article.querySelectorAll(`[${name}]`).forEach(el => el.removeAttribute(name));
+    article.querySelectorAll('.wikilink.missing').forEach(el => el.classList.remove('missing'));
+
+    // 내부 링크: href 를 없애고 모양만 남긴다. 같은 문서 앵커·외부 링크는 그대로.
+    article.querySelectorAll('a[href]').forEach(a => {
+      const href = a.getAttribute('href');
+      if (!isInternalURL(href)) return;
+      const anchor = sameDocumentAnchor(href);
+      if (anchor) { a.setAttribute('href', anchor); return; }
+      const span = doc.createElement('span');
+      for (const attr of Array.from(a.attributes)) if (!LINK_ONLY_ATTRS.test(attr.name)) span.setAttribute(attr.name, attr.value);
+      if (!span.classList.contains('wikilink')) span.classList.add('leaf-link');
+      while (a.firstChild) span.appendChild(a.firstChild);
+      a.replaceWith(span);
+    });
+    article.querySelectorAll('area[href]').forEach(a => { if (isInternalURL(a.getAttribute('href'))) a.removeAttribute('href'); });
+
+    const jobs = [];
+    // 이미지 -> data: URL. 실패하면 원래 src 를 둔다.
+    const dataURLs = new Map();
+    const dataURL = url => { if (!dataURLs.has(url)) dataURLs.set(url, fetchDataURL(url)); return dataURLs.get(url); };
+    article.querySelectorAll('img[src]').forEach(img => {
+      const src = img.getAttribute('src');
+      if (!isInternalURL(src)) return;
+      if (img.hasAttribute('srcset')) img.removeAttribute('srcset');
+      jobs.push(dataURL(new URL(src, location.href).href).then(data => { if (data) img.setAttribute('src', data); }));
+    });
+    // 문서 HTML 이 볼트 파일을 src 로 쓴 스크립트·스타일시트는 내용을 넣는다 (실패하면 그대로).
+    article.querySelectorAll('script[src]').forEach(script => {
+      const src = script.getAttribute('src');
+      if (!isInternalURL(src)) return;
+      jobs.push(fetchText(new URL(src, location.href).href).then(text => {
+        if (text == null) return;
+        script.removeAttribute('src');
+        script.textContent = text.replace(/<\/(script)/gi, '<\\/$1');
+      }));
+    });
+    article.querySelectorAll('link[rel~="stylesheet"][href]').forEach(link => {
+      const href = link.getAttribute('href');
+      if (!isInternalURL(href)) return;
+      jobs.push(fetchText(new URL(href, location.href).href).then(text => {
+        if (text == null) return;
+        const style = doc.createElement('style');
+        style.textContent = text;
+        link.replaceWith(style);
+      }));
+    });
+    // Mermaid: 라이트·다크 두 벌 SVG 를 넣고 CSS 가 고른다 (인쇄는 라이트). 못 그리면 화면 SVG, 그것도 없으면 원문.
+    article.querySelectorAll('pre.mermaid').forEach(pre => {
+      const source = pre.textContent;
+      jobs.push(Promise.all([mermaidSvg(source, 'default'), mermaidSvg(source, 'dark')]).then(([light, dark]) => {
+        if (light && dark) pre.innerHTML = `<span class="leaf-mermaid-light">${light}</span><span class="leaf-mermaid-dark">${dark}</span>`;
+        else if (light || dark || mermaidCache.has(source)) pre.innerHTML = light || dark || mermaidCache.get(source);
+      }));
+    });
+
+    // 순서는 앱 껍데기와 같다: KaTeX, highlight.js, leaf.css (leaf.css 가 hljs 의 pre 여백 등을 덮어쓴다)
+    const styles = [article.querySelector('.katex') ? katexCSS() : ''];
+    const hasCode = !!article.querySelector('pre code, code.hljs');
+    styles.push(hasCode ? fetchText(appURL('vendor/hljs/github.css')) : '');
+    styles.push(hasCode ? fetchText(appURL('vendor/hljs/github-dark.css'))
+      .then(css => css ? `@media screen and (prefers-color-scheme: dark) {\n${css}\n}` : '') : '');
+    styles.push(fetchText(appURL('leaf.css')));
+    const css = await Promise.all(styles);
+    await Promise.all(jobs);
+
+    const h1 = article.querySelector('h1');
+    const title = (options && options.title) || (h1 && h1.textContent.trim()) || 'Leaf 문서';
+    const lang = document.documentElement.getAttribute('lang');
+    return '<!doctype html>\n' +
+      `<html${lang ? ` lang="${escapeHTML(lang)}"` : ''}>\n<head>\n<meta charset="utf-8">\n` +
+      '<meta name="viewport" content="width=device-width, initial-scale=1">\n' +
+      '<meta name="color-scheme" content="light dark">\n<meta name="generator" content="Leaf">\n' +
+      `<title>${escapeHTML(title)}</title>\n` +
+      css.filter(Boolean).map(text => `<style>\n${text.replace(/<\/(style)/gi, '<\\/$1')}\n</style>\n`).join('') +
+      '</head>\n<body>\n' + article.outerHTML + '\n</body>\n</html>\n';
+  }
+
+  LeafRender.exportHTML = function (options) {
+    return buildExport(options || {});
+  };
+
+  // 다크 화면에서 인쇄하면 Mermaid 를 밝은 테마로 바꿔 그렸다가 인쇄 뒤(afterprint 또는 finishPrint) 되돌린다.
+  let printRestore = null;
+  LeafRender.finishPrint = function () {
+    if (printRestore) { const restore = printRestore; printRestore = null; restore(); }
+  };
+  LeafRender.preparePrint = async function () {
+    await settle();
+    LeafRender.finishPrint();
+    if (LEAF.mode === 'code' || liveMermaidTheme() === 'default') return;
+    const saved = [];
+    await Promise.all(Array.from(root.querySelectorAll('pre.mermaid[data-processed]')).map(node => {
+      const source = mermaidSources.get(node);
+      if (source === undefined) return null;
+      return mermaidSvg(source, 'default').then(svg => {
+        if (svg && node.isConnected) { saved.push([node, node.innerHTML]); node.innerHTML = svg; }
+      });
+    }));
+    if (saved.length) {
+      printRestore = () => saved.forEach(([node, html]) => { if (node.isConnected) node.innerHTML = html; });
+    }
+  };
+  LeafRender.print = async function () {
+    await LeafRender.preparePrint();
+    window.addEventListener('afterprint', () => LeafRender.finishPrint(), { once: true });
+    window.print();
   };
 
   LeafRender.ready = true;

@@ -54,3 +54,41 @@
 줄 매핑: 블록 요소(문단·헤딩·목록·항목·표·인용/callout·코드 `<pre>`·mermaid)에 `data-source-line="<원문 줄>"`이 붙는다.
 frontmatter 표는 `0`. 최상위 HTML 블록 앞에는 숨은 표식 `<leaf-line hidden data-source-line>`이 들어간다.
 markdown-it 인스턴스와 위키링크 조회 집합은 한 번 만들어 재사용한다(입력마다 렌더하므로).
+
+## 내보내기·인쇄 API (window.LeafRender)
+
+문서 하나를 HTML 파일이나 PDF(인쇄)로 내보낼 때 쓴다. 일반 보기·미리보기 모두에서 동작한다. md 내보내기는 원문을 그대로 저장하면 되므로 렌더러가 관여하지 않는다.
+
+| API | 설명 |
+|---|---|
+| `LeafRender.exportHTML(options?: {title?})` → `Promise<string>` | 지금 문서(`LEAF.source`, markdown·code 모드)를 **네트워크 없이 열리는 HTML 파일 하나**로 만든다. 아래 규칙 참고 |
+| `LeafRender.print()` → `Promise` | 지연 렌더(Mermaid 디바운스·로딩, 글꼴, 이미지 최대 5초)가 끝난 뒤 `window.print()`. 다크 화면이면 Mermaid를 밝은 테마로 바꿔 그렸다가 `afterprint`에서 되돌린다 |
+| `LeafRender.preparePrint()` → `Promise` | `print()`에서 `window.print()`만 뺀 것. 앱이 웹뷰 네이티브 인쇄(WKWebView `printOperation`, Tauri `print()` 등)를 쓸 때 먼저 await 한다 |
+| `LeafRender.finishPrint()` | `preparePrint()`로 바꾼 Mermaid를 되돌린다. 네이티브 인쇄가 끝나면 부른다(`afterprint`가 오지 않는 환경 대비) |
+
+exportHTML 규칙:
+- 원문을 별도(inert) 문서에 다시 렌더해서 만든다. 화면 DOM을 복사하지 않는 이유: 문서 스크립트가 이미 바꾼 결과가 내보낸 파일에서 또 실행되지 않게, 미리보기가 지운 스크립트도 되살리기 위해.
+- 스타일은 `<style>`로 인라인한다. 순서는 앱 껍데기와 같이 KaTeX → highlight.js → `leaf.css`.
+  - KaTeX CSS는 수식이 있을 때만 넣는다. 글꼴은 화면에서 실제로 로드된 것(`document.fonts`)의 woff2만 data: URL로 넣는다(모르면 전부).
+  - highlight.js는 코드 블록이 있을 때만: `github.css` + `@media screen and (prefers-color-scheme: dark)`로 감싼 `github-dark.css`.
+  - `data-theme`은 넣지 않는다. 내보낸 파일은 보는 사람의 시스템 라이트/다크를 따른다.
+- Mermaid는 라이트(`default`)·다크 테마 SVG 두 벌(`span.leaf-mermaid-light` / `span.leaf-mermaid-dark`)을 넣고 CSS가 고른다. 인쇄는 라이트.
+  SVG 안의 id(화살표 marker 등)는 SVG마다 접두어를 붙여 겹치지 않게 한다.
+- 내부 URL = `leaf:`·`file:` 스킴, `wikilinkBase`로 시작, 앱과 같은 origin(`/vault/`, `/wikilink/`, 상대경로 포함).
+  - `img[src]`(SVG 포함)가 내부 URL이면 `fetch`해서 data: URL로 바꾼다(`srcset`은 지움). 실패하면 원래 src를 둔다.
+  - `<a>`가 내부 URL이면 `<span>`으로 바꾼다(href·target 등 링크 속성만 빼고 class 등은 유지). `a.wikilink` → `span.wikilink`, 그 밖은 `span.leaf-link`.
+    같은 문서를 가리키면 `#앵커`로 남긴다. `#앵커`·http(s)·mailto 등은 그대로.
+  - 문서 HTML의 `<script src>`·`<link rel=stylesheet>`가 내부 URL이면 내용을 인라인한다(실패하면 그대로).
+- 지우는 것: `leaf-line`, `data-source-line`, `data-page`, `data-processed`, `a.wikilink`의 `missing`. Leaf 자체 스크립트(vendor, leaf.js, bridge)는 넣지 않는다. 문서 안 `<script>`는 원문 그대로 유지(파일을 열면 실행된다).
+- `<title>` = `options.title` → 첫 h1 → `Leaf 문서`. `<meta charset>`, viewport, `color-scheme`, `<meta name="generator" content="Leaf">`.
+- 크기 예: `shared/samples/llm-wiki` `wiki/Syntax.md` 약 150KB(KaTeX CSS+글꼴 3개 ≈ 80KB, Mermaid 두 벌 ≈ 42KB), `Transformer.md` 약 123KB.
+
+필요한 것: `fetch`로 `appBase`·볼트 URL을 읽을 수 있어야 한다. 페이지와 출처가 다르면(iOS `leaf://vault` ↔ `leaf://app`) 응답에 `Access-Control-Allow-Origin`이 있어야 한다(iOS 스킴 핸들러는 이미 `*`).
+`fetch`가 안 되면 CSS는 로드된 스타일시트의 규칙으로 대신하지만 글꼴·이미지는 원래 URL로 남는다.
+
+인쇄 CSS(`leaf.css`의 `@media print`): 다크 설정과 상관없이 밝은 색, `@page` 여백 16/15/18mm, 본문 10.5pt, 화면 여백·최대 폭 제거,
+헤딩 뒤 페이지 나눔 피함, 코드·표 행·이미지·callout·수식·Mermaid는 페이지 사이에서 잘리지 않게(`break-inside: avoid`),
+코드는 줄바꿈(`pre-wrap`), 가로 스크롤하던 표·수식은 펼침, 링크는 accent 색 + 밑줄, 배경색 인쇄(`print-color-adjust: exact`).
+
+앱 껍데기 권장: highlight.js 테마 `<link>`의 media를 `github.css` → `print, (prefers-color-scheme: light)`,
+`github-dark.css` → `screen and (prefers-color-scheme: dark)`로 두면 다크 화면에서 인쇄해도 코드 색이 밝은 테마로 나온다.

@@ -65,6 +65,10 @@ shared/samples/    렌더러·앱 확인용 샘플 볼트 (llm-wiki)
   - `update(source)` 다시 렌더(스크롤 유지, Mermaid는 400ms 디바운스), `scrollToLine(line)` 원문 줄(0부터, frontmatter 포함)로 즉시 스크롤,
     `setPages(pages, aliases?)` 없는 위키링크 목록 갱신. 블록 요소에는 `data-source-line`이 붙는다
   - 준비되면 `LeafRender.ready = true`, `webkit.messageHandlers.leafPreviewReady.postMessage(true)`(있으면), `document`에 `leaf-ready` 이벤트. 상세는 `design/README.md`
+- 다른 형식으로 저장: `LeafRender.exportHTML({title?})`는 지금 문서를 네트워크 없이 열리는 HTML 문자열 하나로 돌려준다
+  (CSS·KaTeX 글꼴·이미지 인라인, Mermaid SVG, 내부 링크는 `span`, 문서 `<script>`는 유지, Leaf 스크립트는 제외).
+  `LeafRender.print()`는 지연 렌더를 기다린 뒤 `window.print()`를 부르고, 네이티브 인쇄를 쓰면 `preparePrint()`/`finishPrint()`로 감싼다.
+  md로 저장은 core `vault::export_markdown` 규칙(`core/README.md`)을 따른다. 상세는 `design/README.md`
 - 링크 클릭은 앱이 가로채서 앱 내 탐색으로 처리하고, http(s)는 외부 브라우저로 연다
 - 헤딩 id는 `leaf.js`의 `slugify`가 만들며 `[[문서#헤딩]]` 앵커도 같은 함수를 쓴다
 
