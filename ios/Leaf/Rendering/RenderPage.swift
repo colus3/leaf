@@ -38,8 +38,8 @@ enum RenderPage {
         <meta name="color-scheme" content="light dark">
         <title>\(escape(title))</title>
         <link rel="stylesheet" href="\(app)/vendor/katex/katex.min.css">
-        <link rel="stylesheet" href="\(app)/vendor/hljs/github.css" media="(prefers-color-scheme: light)">
-        <link rel="stylesheet" href="\(app)/vendor/hljs/github-dark.css" media="(prefers-color-scheme: dark)">
+        <link rel="stylesheet" href="\(app)/vendor/hljs/github.css" media="print, (prefers-color-scheme: light)">
+        <link rel="stylesheet" href="\(app)/vendor/hljs/github-dark.css" media="screen and (prefers-color-scheme: dark)">
         <link rel="stylesheet" href="\(app)/leaf.css">
         </head>
         <body>

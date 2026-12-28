@@ -40,6 +40,10 @@ final class Workspace {
     private(set) var saveRequest = 0
     /// 값이 바뀌면 열린 편집기가 미리보기 배치를 다음 것으로 바꾼다 (⌘⇧P).
     private(set) var previewToggleRequest = 0
+    /// 내보내는 중인 형식 (진행 표시용). nil이면 내보내는 중이 아니다.
+    var exportingFormat: ExportFormat?
+    /// 열린 편집기에 저장하지 않은 내용이 있는지. 편집기가 기록하고, 내보내기 전에 확인한다.
+    @ObservationIgnored var hasUnsavedEdits = false
 
     private(set) var backlinks: [URL: [Backlink]] = [:]
     /// git 동기화 상태와 동작

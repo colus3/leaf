@@ -85,14 +85,21 @@ struct TextEditorView: View {
             .safeAreaInset(edge: .top, spacing: 0) { banner }
             .toolbar { layoutControl }
             .task { load() }
-            .onChange(of: text) { scheduleSave() }
+            .onChange(of: text) {
+                workspace.hasUnsavedEdits = text != savedText
+                scheduleSave()
+            }
+            .onChange(of: savedText) { workspace.hasUnsavedEdits = text != savedText }
             .onChange(of: workspace.saveRequest) { save() }
             .onChange(of: workspace.reloadToken) { checkExternalChange() }
             .onChange(of: workspace.previewToggleRequest) {
                 guard canPreview else { return }
                 setLayout(layout.next(compact: isCompact))
             }
-            .onDisappear { save(interactive: false) }
+            .onDisappear {
+                save(interactive: false)
+                workspace.hasUnsavedEdits = false
+            }
             .alert("다른 곳의 변경을 덮어씁니다. 저장할까요?", isPresented: $isOverwriteAlertShown) {
                 Button("취소", role: .cancel) {}
                 Button("덮어쓰기") {

@@ -64,6 +64,81 @@ final class ScreenTests: XCTestCase {
         shot("\(prefix)-connect-web-auth")
     }
 
+    /// 저장 위치 선택 화면의 [저장] 버튼 (시스템 언어에 따라 Save)
+    private var pickerSaveButton: XCUIElement {
+        app.buttons.matching(NSPredicate(format: "label IN %@", ["저장", "Save"])).firstMatch
+    }
+
+    /// 저장 위치 선택 시트를 위쪽 손잡이에서 아래로 끌어 닫는다 (목록을 끌면 스크롤만 된다).
+    private func dismissPicker() {
+        let top = app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.09))
+        top.press(forDuration: 0.1, thenDragTo: app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.95)))
+        sleep(2)
+        shot("\(isPad ? "pad" : "phone")-saveas-after-dismiss")
+    }
+
+    /// 문서 툴바 "다른 형식으로 저장" → PDF로 저장 → 파일 앱 저장 위치 선택 화면이 뜬다. "공유…" 하위 메뉴도 확인한다.
+    func testSaveAsOtherFormatShowsPicker() throws {
+        let prefix = isPad ? "pad" : "phone"
+        try launch(["-LeafOpenDoc", "wiki/Syntax.md"])
+        func openMenu() {
+            let menu = app.buttons["export-menu"]
+            if !menu.waitForExistence(timeout: 5) {
+                // 좁은 화면은 툴바 버튼이 "더 보기"로 밀릴 수 있다.
+                app.navigationBars.buttons.allElementsBoundByIndex.last?.tap()
+            }
+            XCTAssertTrue(menu.waitForExistence(timeout: 5))
+            menu.tap()
+        }
+        openMenu()
+        XCTAssertTrue(app.buttons["export-pdf"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.buttons["export-html"].exists)
+        XCTAssertTrue(app.buttons["export-markdown"].exists)
+        shot("\(prefix)-saveas-menu")
+        app.buttons["export-share"].tap()
+        XCTAssertTrue(app.buttons["share-pdf"].waitForExistence(timeout: 5))
+        shot("\(prefix)-saveas-share-menu")
+        app.buttons["share-pdf"].tap()
+        // 공유 시트
+        sleep(4)
+        shot("\(prefix)-saveas-share-sheet")
+        let close = app.buttons["Close"].exists ? app.buttons["Close"] : app.buttons["닫기"]
+        if close.exists { close.tap() } else { app.swipeDown() }
+        sleep(1)
+
+        openMenu()
+        XCTAssertTrue(app.buttons["export-pdf"].waitForExistence(timeout: 5))
+        app.buttons["export-pdf"].tap()
+        // 저장 위치 선택 화면(문서 피커)이 뜬다.
+        sleep(5)
+        shot("\(prefix)-saveas-pdf-picker")
+        if let wait = ProcessInfo.processInfo.environment["LEAF_PICKER_WAIT"], let seconds = UInt32(wait) { sleep(seconds) }
+        // 저장 위치 선택 화면의 [저장] 버튼 (시스템 언어에 따라 Save)
+        let save = pickerSaveButton
+        XCTAssertTrue(save.waitForExistence(timeout: 5), "저장 위치 선택 화면이 떠야 한다")
+        dismissPicker()
+
+        // HTML·Markdown도 저장 위치 선택 화면까지
+        for format in ["html", "markdown"] {
+            sleep(2)
+            openMenu()
+            XCTAssertTrue(app.buttons["export-\(format)"].waitForExistence(timeout: 5))
+            app.buttons["export-\(format)"].tap()
+            let save = pickerSaveButton
+            XCTAssertTrue(save.waitForExistence(timeout: 20), "\(format): 저장 위치 선택 화면이 떠야 한다")
+            shot("\(prefix)-saveas-\(format)-picker")
+            if let wait = ProcessInfo.processInfo.environment["LEAF_PICKER_WAIT"], let seconds = UInt32(wait) { sleep(seconds) }
+            // LEAF_PICKER_SAVE=1: Markdown은 실제로 [저장]을 눌러 md와 _files 폴더가 함께 복사되는지 본다 (앱 Documents에 저장됨).
+            if format == "markdown", ProcessInfo.processInfo.environment["LEAF_PICKER_SAVE"] == "1" {
+                save.tap()
+                sleep(3)
+                shot("\(prefix)-saveas-markdown-saved")
+            } else {
+                dismissPicker()
+            }
+        }
+    }
+
     /// 사이드바의 새 문서 버튼 → 이름 입력 → 만들기 → 편집기가 새 문서의 초기 내용으로 열린다.
     func testNewDocumentButtonOpensEditor() throws {
         let name = "UI 새 문서 \(Int(Date().timeIntervalSince1970))"

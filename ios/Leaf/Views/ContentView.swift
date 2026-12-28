@@ -79,6 +79,9 @@ struct ContentView: View {
                         ) { workspace.toggleEditing() }
                         .help(workspace.isEditing ? "읽기 모드로 전환 (⌘E)" : "편집 모드로 전환 (⌘E)")
                     }
+                    if let file = workspace.selection, !ExportFormat.available(for: file).isEmpty {
+                        ExportMenu(file: file)
+                    }
                     if sizeClass != .compact {
                         if workspace.selection != nil {
                             Button("백링크", systemImage: "link") { workspace.isBacklinksPresented.toggle() }
@@ -153,6 +156,15 @@ struct ContentView: View {
             }
         }
         .animation(.default, value: workspace.notice)
+        // 내보내는 중 (렌더링·PDF 만들기에 1~2초 걸린다)
+        .overlay {
+            if let format = workspace.exportingFormat {
+                ProgressView("\(format.shareTitle) 파일 만드는 중…")
+                    .padding(LeafSpace.lg)
+                    .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 12))
+                    .accessibilityIdentifier("export-progress")
+            }
+        }
         .sheet(item: $workspace.moveSourceRequest) { source in
             MoveFolderSheet(source: source).tint(LeafColor.accent)
         }
@@ -255,4 +267,47 @@ extension ContentView {
 
 extension Color {
     static let leafGreen = LeafColor.accent
+}
+
+/// 문서 보기 툴바의 "다른 형식으로 저장" 메뉴 (PDF · HTML · Markdown, 맨 아래 "공유…")
+struct ExportMenu: View {
+    @Environment(Workspace.self) private var workspace
+    let file: URL
+
+    var body: some View {
+        Menu {
+            ExportButtons(file: file)
+        } label: {
+            Label("다른 형식으로 저장", systemImage: "square.and.arrow.down.on.square")
+        }
+        .disabled(workspace.exportingFormat != nil)
+        .accessibilityIdentifier("export-menu")
+        .help("이 문서를 PDF · HTML · Markdown 파일로 저장")
+    }
+}
+
+/// 저장 형식 버튼들과 "공유…" (툴바 메뉴와 사이드바 길게 누르기 메뉴가 함께 쓴다)
+struct ExportButtons: View {
+    @Environment(Workspace.self) private var workspace
+    let file: URL
+
+    var body: some View {
+        let formats = ExportFormat.available(for: file)
+        ForEach(formats) { format in
+            Button(format.title, systemImage: format.systemImage) {
+                workspace.export(file, as: format)
+            }
+            .accessibilityIdentifier("export-\(format.rawValue)")
+        }
+        Divider()
+        Menu("공유…", systemImage: "square.and.arrow.up") {
+            ForEach(formats) { format in
+                Button(format.shareTitle, systemImage: format.systemImage) {
+                    workspace.export(file, as: format, to: .share)
+                }
+                .accessibilityIdentifier("share-\(format.rawValue)")
+            }
+        }
+        .accessibilityIdentifier("export-share")
+    }
 }

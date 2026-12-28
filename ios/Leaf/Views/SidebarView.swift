@@ -199,6 +199,11 @@ struct SidebarView: View {
                     workspace.requestNewEntry(.document, in: node.url.deletingLastPathComponent())
                 }
             }
+            if !node.isDirectory, !ExportFormat.available(for: node.url).isEmpty {
+                Menu("다른 형식으로 저장", systemImage: "square.and.arrow.down.on.square") {
+                    ExportButtons(file: node.url)
+                }
+            }
             Divider()
             Button("이동…", systemImage: "folder") {
                 workspace.moveSourceRequest = MoveSource(url: node.url, isDirectory: node.isDirectory)
