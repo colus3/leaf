@@ -25,6 +25,10 @@ notify = "8"
 # canonicalize 결과에 Windows `\\?\` 접두어가 붙지 않게 (경로 저장·표시·비교)
 dunce = "1"
 
+# macOS: PDF 내보내기 인쇄 시트가 닫혔는지 확인 (NSWindow attachedSheet). wry 가 이미 쓰는 버전.
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"
+
 # Windows: 이미 떠 있는 Leaf에 "연결 프로그램으로 열기"·아이콘에 놓기 경로를 넘긴다 (두 번째 창을 띄우지 않음).
 # macOS는 LaunchServices가 한 번만 띄우고 RunEvent::Opened 로 넘겨 준다.
 [target.'cfg(windows)'.dependencies]

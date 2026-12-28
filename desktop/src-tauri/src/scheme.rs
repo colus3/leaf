@@ -44,6 +44,14 @@ pub fn handle<R: Runtime>(ctx: UriSchemeContext<'_, R>, req: Request<Vec<u8>>) -
     if route == "/__bridge.js" {
         return ok(BRIDGE_JS.as_bytes().to_vec(), "text/javascript; charset=utf-8");
     }
+    // PDF 내보내기 인쇄 창의 신호 (export.rs). 인쇄 창(label `print-…`)이 보낸 것만 처리한다.
+    if route == "/__print-ready" {
+        return ok(crate::export::print_ready(app, ctx.webview_label()).as_bytes().to_vec(), "text/plain; charset=utf-8");
+    }
+    if route == "/__print-done" {
+        crate::export::print_done(app, ctx.webview_label());
+        return ok(Vec::new(), "text/plain; charset=utf-8");
+    }
     if let Some(rest) = route.strip_prefix("/app/") {
         return serve_app(app, rest);
     }
@@ -225,8 +233,8 @@ fn shell<R: Runtime>(app: &AppHandle<R>, file: &Path, origin: &str, mode: &str, 
 <meta name="color-scheme" content="light dark">
 <title>{title}</title>
 <link rel="stylesheet" href="{app}/vendor/katex/katex.min.css">
-<link rel="stylesheet" href="{app}/vendor/hljs/github.css" media="(prefers-color-scheme: light)">
-<link rel="stylesheet" href="{app}/vendor/hljs/github-dark.css" media="(prefers-color-scheme: dark)">
+<link rel="stylesheet" href="{app}/vendor/hljs/github.css" media="print, (prefers-color-scheme: light)">
+<link rel="stylesheet" href="{app}/vendor/hljs/github-dark.css" media="screen and (prefers-color-scheme: dark)">
 <link rel="stylesheet" href="{app}/leaf.css">
 <style>
 /* macOS 오버레이 스크롤바는 iframe 안에서 위치 표시가 안 보일 수 있어, 항상 보이는 얇은 스크롤바를 쓴다. */

@@ -2,6 +2,7 @@
 //! 비즈니스 로직은 `leaf-core`를 호출하고, 여기서는 연결과 git 서비스 연결 보관(설정 파일 + OS 키체인, connect.rs)만 한다.
 
 mod connect;
+mod export;
 mod external;
 mod open;
 mod recent;
@@ -256,6 +257,29 @@ async fn backlinks(state: State<'_, VaultState>, path: String) -> Res<Vec<Backli
 #[tauri::command]
 fn outgoing_links(state: State<VaultState>, path: String) -> Res<Vec<WikiLink>> {
     with_vault(&state, |v| v.outgoing_links(&path))
+}
+
+// ---------------------------------------------------------------- 내보내기 (export.rs)
+// 저장 경로는 Rust 가 띄운 저장 대화상자에서만 받는다. 대화상자는 기다리는 동안 막히므로 백그라운드에서.
+
+/// HTML 로 내보내기. `html`: 렌더러가 만든 단일 HTML (md 문서). 없으면 원본(html 파일)을 복사한다.
+/// `name`: 기본 파일 이름(확장자 없이). 저장한 경로, 취소하면 None.
+#[tauri::command]
+async fn export_html(app: AppHandle, path: String, loose: bool, name: String, html: Option<String>) -> Res<Option<String>> {
+    blocking(move || export::save_html(&app, &path, loose, &name, html)).await
+}
+
+/// Markdown 으로 내보내기 (core `write_markdown_export`, 이미지는 `<이름>_files/`).
+#[tauri::command]
+async fn export_markdown(app: AppHandle, path: String, name: String) -> Res<Option<export::MarkdownSaved>> {
+    blocking(move || export::save_markdown(&app, &path, &name)).await
+}
+
+/// PDF 로 내보내기: 문서를 인쇄 창에 띄우고 시스템 인쇄 창을 연다.
+/// (Windows 는 동기 command 에서 창을 만들면 멈출 수 있어 async)
+#[tauri::command]
+async fn export_print(app: AppHandle, path: String, loose: bool, name: String) -> Res<()> {
+    export::open_print_window(&app, &path, loose, &name)
 }
 
 // ---------------------------------------------------------------- git 서비스 연결 (connect.rs)
@@ -584,6 +608,7 @@ pub fn run() {
         .register_uri_scheme_protocol("leaf", |ctx, req| scheme::handle(ctx, req))
         .invoke_handler(tauri::generate_handler![
             initial_vault, take_open_request, loose_follow, loose_close, open_vault, vault_list, vault_forget, last_vault, path_state, create_document, create_folder, suggest_document_name, suggest_folder_name, delete_file, move_preview, move_entry, vault_titles, refresh_vault, vault_tree, home_path, resolve_wikilink, resolve_relative_link, doc_title, read_text, write_text, external_info, open_external, reveal_file,
+            export_html, export_markdown, export_print,
             search, backlinks, outgoing_links,
             git_sync, git_provider,
             conn_services, conn_list, conn_token, conn_device_start, conn_device_wait, conn_device_cancel, conn_remove, conn_repos, conn_for_vault, conn_set_vault, conn_for_url, conn_migrate_legacy,

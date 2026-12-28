@@ -345,3 +345,15 @@ body.tree-dragging .row:hover { background: none; }
 }
 #drop-overlay .drop-title { font-size: 1.2em; font-weight: 600; color: var(--leaf-accent); }
 #drop-overlay .drop-sub { margin-top: var(--leaf-space-xs); color: var(--leaf-muted); font-size: var(--leaf-font-size-small); }
+
+/* 내보내기 */
+#toast .toast-action {
+  margin-left: 12px; padding: 2px 10px; border: 1px solid currentColor; border-radius: var(--leaf-radius-md);
+  background: transparent; color: inherit; font: inherit; cursor: pointer;
+}
+#btn-export.open { color: var(--leaf-fg); }
+.menu-item.has-sub::after { content: "▸"; margin-left: auto; color: var(--leaf-muted); }
+.menu-item .kbd { margin-left: auto; color: var(--leaf-muted); font-size: var(--leaf-font-size-small); }
+/* 렌더만 하고 보이지 않는 iframe (Mermaid 등이 크기를 잴 수 있게 display:none 대신 화면 밖에 둔다) */
+.export-frame { position: fixed; left: -10000px; top: 0; width: 900px; height: 1200px; border: 0; visibility: hidden; pointer-events: none; }
+.export-menu { width: 240px; }

@@ -94,7 +94,7 @@ const el = {
   editwrap: $("editwrap"), preview: $<HTMLIFrameElement>("preview"), editView: $("edit-view"),
   empty: $("empty"), external: $("external"), title: $("doc-title"), dirtyDot: $("dirty-dot"),
   btnBack: $<HTMLButtonElement>("btn-back"), btnForward: $<HTMLButtonElement>("btn-forward"),
-  btnEdit: $<HTMLButtonElement>("btn-edit"), btnSave: $<HTMLButtonElement>("btn-save"), btnCancel: $<HTMLButtonElement>("btn-cancel"),
+  btnEdit: $<HTMLButtonElement>("btn-edit"), btnExport: $<HTMLButtonElement>("btn-export"), btnSave: $<HTMLButtonElement>("btn-save"), btnCancel: $<HTMLButtonElement>("btn-cancel"),
   btnHome: $<HTMLButtonElement>("btn-home"), vaultName: $("vault-name"),
   btnNewDoc: $<HTMLButtonElement>("btn-new-doc"),
   gitLine: $("git-line"), gitText: $("git-text"),
@@ -109,13 +109,21 @@ function errMsg(e: unknown): string {
 }
 
 let toastTimer = 0;
-function toast(text: string, error = false) {
+/** 아래쪽 알림. `action` 을 주면 버튼을 붙이고 조금 더 오래 보인다. */
+function toast(text: string, error = false, action?: { label: string; run: () => void }) {
   const t = $("toast");
   t.textContent = text;
   t.className = error ? "error" : "";
+  if (action) {
+    const b = document.createElement("button");
+    b.className = "toast-action";
+    b.textContent = action.label;
+    b.addEventListener("click", () => { t.hidden = true; action.run(); });
+    t.append(b);
+  }
   t.hidden = false;
   clearTimeout(toastTimer);
-  toastTimer = window.setTimeout(() => (t.hidden = true), error ? 6000 : 2500);
+  toastTimer = window.setTimeout(() => (t.hidden = true), error ? 6000 : action ? 7000 : 2500);
 }
 
 const baseName = (p: string) => p.split("/").pop() ?? p;
@@ -546,6 +554,12 @@ el.tree.addEventListener("contextmenu", (e) => {
         menuItem(ICON_EXTERNAL, "기본 앱으로 열기", () => { close(); void openExternal(path, true); }),
         menuItem(ICON_FILE_PLUS, "같은 폴더에 새 문서", () => { close(); void openNewDocDialog(parentDir(path)); }),
       );
+      const target = vaultExportTarget(path);
+      if (target) {
+        const item = menuItem(ICON_EXPORT, "다른 형식으로 저장", () => openExportSubmenu(item, target, close), "has-sub");
+        item.setAttribute("aria-haspopup", "menu");
+        box.append(item);
+      }
     }
     if (!r.dataset.pinned) { // 맨 위의 홈·변경 기록은 옮기지 않는다
       const sep = document.createElement("div");
@@ -832,6 +846,7 @@ function updateToolbar() {
   el.btnForward.disabled = state.forward.length === 0 || state.editing;
   const canEdit = !!state.current && isMarkdown(state.current.path);
   el.btnEdit.hidden = !canEdit || state.editing;
+  el.btnExport.hidden = !currentExportTarget();
   el.btnSave.hidden = !state.editing; el.btnCancel.hidden = !state.editing;
   el.dirtyDot.hidden = !(state.editing && state.dirty);
   el.editView.hidden = !state.editing;
@@ -849,6 +864,151 @@ async function goForward() {
   if (!next || !(await confirmDiscard())) { if (next) state.forward.push(next); return; }
   if (state.current) state.back.push(state.current);
   await show(next.path, next.hash);
+}
+
+// ---------------------------------------------------------------- 내보내기 (문서 하나: HTML · Markdown · PDF)
+// 저장 위치는 Rust(export.rs)가 띄운 저장 대화상자에서 정하고, 파일 쓰기도 Rust가 한다.
+// - HTML: md 문서는 숨은 iframe에 저장된 파일을 띄워 렌더러 `LeafRender.exportHTML()` 결과(단일 HTML)를 받는다
+//         (앱과 문서는 출처가 달라 bridge.js와 postMessage로 주고받는다). html 파일은 원본을 그대로 복사한다.
+// - Markdown: core `write_markdown_export` (이미지는 `<이름>_files/` 폴더로).
+// - PDF: 문서를 인쇄 창에 띄우고 시스템 인쇄 창을 연다 (export.rs).
+// 언제나 **저장된 파일** 기준이다. 편집 중인 문서를 내보내면 먼저 저장한다.
+
+type ExportFormat = "html" | "markdown" | "pdf";
+/** 내보낼 문서. `loose`: 볼트 밖 단독 보기 파일 (path 는 파일 이름) */
+interface ExportTarget { path: string; loose: boolean; kind: "markdown" | "html"; name: string; title: string }
+interface MarkdownSaved { path: string; assets: number; assets_dir: string | null }
+
+const ICON_EXPORT = '<svg viewBox="0 0 24 24"><path d="M12 3v12"/><path d="m8 7 4-4 4 4"/><path d="M8 11H6a2 2 0 0 0-2 2v6a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-6a2 2 0 0 0-2-2h-2"/></svg>';
+const ICON_CODE = '<svg viewBox="0 0 24 24"><path d="m16 18 6-6-6-6"/><path d="m8 6-6 6 6 6"/></svg>';
+const ICON_MD = '<svg viewBox="0 0 24 24"><rect x="2" y="5" width="20" height="14" rx="2"/><path d="M6 15V9l3 3 3-3v6"/><path d="M17 9v6"/><path d="m15 13 2 2 2-2"/></svg>';
+const ICON_PDF = '<svg viewBox="0 0 24 24"><path d="M6 9V2h12v7"/><path d="M6 18H4a2 2 0 0 1-2-2v-5a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2v5a2 2 0 0 1-2 2h-2"/><rect x="6" y="14" width="12" height="8"/></svg>';
+
+const isHtmlPath = (p: string) => /\.(html?|xhtml)$/i.test(p);
+const stemOf = (p: string) => baseName(p).replace(/\.[^.]+$/, "") || baseName(p);
+
+/** 볼트 파일의 내보내기 대상 (md·html 만). */
+function vaultExportTarget(path: string): ExportTarget | null {
+  const kind = isMarkdown(path) ? "markdown" : isHtmlPath(path) ? "html" : null;
+  if (!kind) return null;
+  const name = stemOf(path);
+  return { path, loose: false, kind, name, title: state.titles.get(path) ?? name };
+}
+
+/** 지금 보고 있는 문서의 내보내기 대상 */
+function currentExportTarget(): ExportTarget | null {
+  if (state.loose) {
+    const a = state.loose;
+    const kind = a.markdown ? "markdown" : isHtmlPath(a.name) ? "html" : null;
+    if (!kind) return null;
+    return { path: a.name, loose: true, kind, name: stemOf(a.name), title: el.title.textContent || stemOf(a.name) };
+  }
+  if (!state.current || state.external) return null;
+  const t = vaultExportTarget(state.current.path);
+  if (t && el.title.textContent) t.title = el.title.textContent;
+  return t;
+}
+
+/** 이 대상이 고를 수 있는 형식 (Markdown 은 볼트의 md 문서만) */
+function exportFormats(t: ExportTarget): ExportFormat[] {
+  return t.kind === "markdown" && !t.loose ? ["pdf", "html", "markdown"] : ["pdf", "html"];
+}
+
+function fillExportMenu(box: HTMLElement, t: ExportTarget, close: () => void) {
+  const items: Record<ExportFormat, [string, string]> = {
+    html: [ICON_CODE, "HTML로 저장…"],
+    markdown: [ICON_MD, "Markdown으로 저장…"],
+    pdf: [ICON_PDF, "PDF로 저장…"],
+  };
+  const head = document.createElement("div");
+  head.className = "head";
+  head.textContent = "다른 형식으로 저장";
+  box.append(head);
+  for (const f of exportFormats(t)) {
+    const [icon, label] = items[f];
+    const b = menuItem(icon, label, () => { close(); void exportDoc(t, f); });
+    const key = f === "html" ? (IS_WINDOWS ? "Ctrl+Shift+E" : "⌘⇧E") : f === "pdf" ? (IS_WINDOWS ? "Ctrl+P" : "⌘P") : "";
+    if (key) { const k = document.createElement("span"); k.className = "kbd"; k.textContent = key; b.append(k); }
+    box.append(b);
+  }
+}
+
+/** 우클릭 메뉴의 "다른 형식으로 저장 ▸" 하위 메뉴. 고르면 바깥 메뉴도 닫는다. */
+function openExportSubmenu(item: HTMLElement, t: ExportTarget, closeParent: () => void) {
+  const r = item.getBoundingClientRect();
+  const fits = r.right + 240 + 8 <= window.innerWidth;
+  popover({ x: fits ? r.right + 2 : Math.max(8, r.left - 242), y: r.top }, "context-menu export-menu", (box, close) =>
+    fillExportMenu(box, t, () => { close(); closeParent(); }));
+}
+
+function exportShortcut(f: ExportFormat) {
+  if (document.querySelector(".overlay, .popover")) return;
+  const t = currentExportTarget();
+  if (t && exportFormats(t).includes(f)) void exportDoc(t, f);
+}
+
+let exporting = false;
+
+async function exportDoc(t: ExportTarget, f: ExportFormat) {
+  if (exporting) return;
+  // 편집 중인 그 문서면 먼저 저장한다 (내보내기는 저장된 파일 기준)
+  if (!t.loose && state.editing && state.current?.path === t.path && state.dirty) {
+    if (!(await saveEdit())) return;
+  }
+  exporting = true;
+  try {
+    if (f === "pdf") {
+      await invoke("export_print", { path: t.path, loose: t.loose, name: t.title });
+      toast(IS_WINDOWS
+        ? "인쇄 창에서 프린터를 \"Microsoft Print to PDF\"로 고르세요."
+        : "인쇄 창 왼쪽 아래 \"PDF\" ▸ \"PDF로 저장\"을 고르세요.");
+      return;
+    }
+    if (f === "markdown") {
+      const out = await invoke<MarkdownSaved | null>("export_markdown", { path: t.path, name: t.name });
+      if (out) exported(out.path, out.assets ? `이미지 ${out.assets}개를 ${out.assets_dir} 폴더에 함께 저장` : "");
+      return;
+    }
+    const html = t.kind === "markdown" ? await renderExportHTML(t) : null;
+    const dest = await invoke<string | null>("export_html", { path: t.path, loose: t.loose, name: t.name, html });
+    if (dest) exported(dest);
+  } catch (e) {
+    toast(errMsg(e), true);
+  } finally {
+    exporting = false;
+  }
+}
+
+function exported(dest: string, extra = "") {
+  toast(`저장했어요${extra ? ` · ${extra}` : ""}`, false, {
+    label: IS_WINDOWS ? "탐색기에서 보기" : "Finder에서 보기",
+    run: () => void revealItemInDir(dest).catch((e) => toast(errMsg(e), true)),
+  });
+}
+
+/** 저장된 md 문서를 숨은 iframe에 렌더해서 단일 HTML 문자열을 받는다. */
+function renderExportHTML(t: ExportTarget): Promise<string> {
+  const id = `${Date.now()}-${Math.random().toString(36).slice(2)}`;
+  const frame = document.createElement("iframe");
+  frame.className = "export-frame";
+  frame.setAttribute("aria-hidden", "true");
+  frame.tabIndex = -1;
+  frame.src = t.loose && state.loose ? `${ORIGIN}${state.loose.url_path}?_=${Date.now()}` : docURL(t.path, "", true);
+  return new Promise<string>((resolve, reject) => {
+    const done = () => { clearTimeout(timer); window.removeEventListener("message", onMsg); frame.remove(); };
+    const timer = window.setTimeout(() => { done(); reject(new Error("HTML을 만들지 못했습니다 (시간 초과)")); }, 30000);
+    const onMsg = (ev: MessageEvent) => {
+      if (ev.source !== frame.contentWindow) return;
+      const d = ev.data as { leaf?: string; id?: string; html?: string; error?: string } | null;
+      if (d?.leaf !== "export-html-result" || d.id !== id) return;
+      done();
+      if (typeof d.html === "string") resolve(d.html);
+      else reject(new Error(d.error || "HTML을 만들지 못했습니다"));
+    };
+    window.addEventListener("message", onMsg);
+    frame.addEventListener("load", () => frame.contentWindow?.postMessage({ leaf: "export-html", id, title: t.title }, "*"), { once: true });
+    document.body.append(frame);
+  });
 }
 
 // ---------------------------------------------------------------- 바깥에서 열기 (끌어다 놓기, Dock, 다음으로 열기, 실행 인자)
@@ -1188,6 +1348,8 @@ window.addEventListener("message", (ev) => {
   if (data.key === "n") newDocShortcut();
   else if (data.key === "s" && state.editing) void saveEdit();
   else if (data.key === "\\" && state.editing) cycleEditView();
+  else if (data.key === "export-html") exportShortcut("html");
+  else if (data.key === "p") exportShortcut("pdf");
 });
 
 // ---------------------------------------------------------------- 편집
@@ -2951,6 +3113,12 @@ el.btnHome.addEventListener("click", () => state.vault?.home && void navigate(st
 el.btnBack.addEventListener("click", () => void goBack());
 el.btnForward.addEventListener("click", () => void goForward());
 el.btnEdit.addEventListener("click", () => void startEdit());
+el.btnExport.addEventListener("click", () => {
+  const t = currentExportTarget();
+  if (!t) return;
+  el.btnExport.classList.add("open");
+  popover(el.btnExport, "context-menu export-menu", (box, close) => fillExportMenu(box, t, close), () => el.btnExport.classList.remove("open"));
+});
 el.btnSave.addEventListener("click", () => void saveEdit());
 el.btnCancel.addEventListener("click", () => void cancelEdit());
 el.gitLine.addEventListener("click", openGitDialog);
@@ -2961,6 +3129,8 @@ window.addEventListener("keydown", (e) => {
   const mod = e.metaKey || e.ctrlKey;
   if (!mod) return;
   if (e.key === "k") { e.preventDefault(); el.search.focus(); el.search.select(); }
+  else if (e.key.toLowerCase() === "e" && e.shiftKey && !e.altKey) { e.preventDefault(); exportShortcut("html"); }
+  else if (e.key.toLowerCase() === "p" && !e.shiftKey && !e.altKey) { e.preventDefault(); exportShortcut("pdf"); }
   else if (e.key.toLowerCase() === "n" && !e.shiftKey && !e.altKey) { e.preventDefault(); newDocShortcut(); }
   else if (e.key === "s" && state.editing) { e.preventDefault(); void saveEdit(); }
   else if (e.key === "\\" && state.editing && !e.shiftKey && !e.altKey) { e.preventDefault(); cycleEditView(); }
