@@ -26,8 +26,7 @@ final class PerfTests: XCTestCase {
         for folder in folders {
             let cell = app.cells.containing(.staticText, identifier: folder).firstMatch
             guard cell.waitForExistence(timeout: 5) else { print("TREE", app.debugDescription); throw XCTSkip("폴더 없음: \(folder)") }
-            // 행을 누르면 선택만 되므로 오른쪽 끝의 펼침 버튼을 누른다.
-            cell.coordinate(withNormalizedOffset: CGVector(dx: 0.95, dy: 0.5)).tap()
+            cell.tap()
             sleep(1)
         }
 

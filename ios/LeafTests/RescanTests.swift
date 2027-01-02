@@ -66,3 +66,48 @@ struct RescanTests {
         #expect(workspace.reloadToken > token2)
     }
 }
+
+@MainActor
+struct SidebarExpansionTests {
+    @Test func expandedFoldersSurviveRescanAndResetOnVaultSwitch() async throws {
+        let manager = FileManager.default
+        let base = manager.temporaryDirectory.appending(path: "leaf-expand-\(UUID().uuidString)", directoryHint: .isDirectory)
+        defer { try? manager.removeItem(at: base) }
+        for vault in ["one", "two"] {
+            let folder = base.appending(path: "\(vault)/wiki", directoryHint: .isDirectory)
+            try manager.createDirectory(at: folder, withIntermediateDirectories: true)
+            try Data("# a".utf8).write(to: folder.appending(path: "a.md"))
+        }
+        let bookmarkKey = "vaultBookmark"
+        let savedBookmark = UserDefaults.standard.data(forKey: bookmarkKey)
+        defer { UserDefaults.standard.set(savedBookmark, forKey: bookmarkKey) }
+
+        let workspace = Workspace()
+        func waitScan() async throws {
+            for _ in 0..<200 {
+                try await Task.sleep(for: .milliseconds(50))
+                if !workspace.tree.isEmpty { break }
+            }
+            try await Task.sleep(for: .milliseconds(300))
+        }
+        workspace.open(folder: base.appending(path: "one", directoryHint: .isDirectory), remember: false)
+        try await waitScan()
+        let folder = try #require(workspace.tree.first?.url)
+        // 행 탭은 URL 모양으로 폴더를 구분한다.
+        #expect(folder.hasDirectoryPath)
+        workspace.expandedFolders = [folder]
+
+        try Data("# b".utf8).write(to: folder.appending(path: "b.md"))
+        workspace.rescan()
+        try await Task.sleep(for: .milliseconds(500))
+        #expect(workspace.files.count == 2)
+        // 다시 스캔한 트리의 폴더도 같은 값이어야 펼친 상태가 이어진다.
+        #expect(workspace.tree.first.map { workspace.expandedFolders.contains($0.url) } == true)
+
+        workspace.open(folder: base.appending(path: "two", directoryHint: .isDirectory), remember: false)
+        #expect(workspace.expandedFolders.isEmpty)
+        workspace.expandedFolders = [folder]
+        workspace.closeVault()
+        #expect(workspace.expandedFolders.isEmpty)
+    }
+}

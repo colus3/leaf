@@ -8,6 +8,8 @@ final class Workspace {
     private(set) var rootURL: URL?
     private(set) var tree: [FileNode] = []
     private(set) var files: [FileNode] = []
+    /// 사이드바 트리에서 펼친 폴더. 다시 스캔해도 유지하고, 볼트를 바꾸면 비운다.
+    var expandedFolders: Set<URL> = []
     private(set) var selection: URL? {
         // 새로 연 문서는 그 시점의 파일 상태로 그려지므로, 다음 스캔에서 비교할 기준으로 기록한다.
         didSet { if selection != oldValue { displayedStamp = selection.flatMap(FileStamp.init) } }
@@ -126,6 +128,7 @@ final class Workspace {
         }
         // /private/var ↔ /var 같은 표기 차이로 경로 비교가 어긋나지 않게 항상 standardized 형태를 쓴다.
         rootURL = VaultLibrary.canonical(url)
+        expandedFolders = []
         selection = nil
         fragment = nil
         isEditing = false
@@ -164,6 +167,7 @@ final class Workspace {
         rootURL = nil
         tree = []
         files = []
+        expandedFolders = []
         selection = nil
         fragment = nil
         isEditing = false

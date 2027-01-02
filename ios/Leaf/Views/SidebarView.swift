@@ -33,7 +33,7 @@ struct SidebarView: View {
                         if let log = workspace.logURL { pinnedRow("변경 기록", systemImage: "clock.arrow.circlepath", url: log) }
                     }
                 }
-                OutlineGroup(workspace.tree, children: \.children) { node in
+                TreeRows(nodes: workspace.tree, isExpanded: expansion) { node in
                     row(node, context)
                 }
                 .listRowBackground(Color.clear)
@@ -115,13 +115,35 @@ struct SidebarView: View {
         .modifier(MoveDropTarget(folder: workspace.rootURL, dropTarget: $dropTarget))
     }
 
-    /// 폴더 선택은 무시하고, 파일 선택만 탐색으로 연결한다.
+    /// 폴더의 펼침 상태. 행 탭과 ">" 버튼이 같은 상태를 바꾼다.
+    private func expansion(_ folder: URL) -> Binding<Bool> {
+        Binding(
+            get: { workspace.expandedFolders.contains(folder) },
+            set: { expanded in
+                if expanded {
+                    workspace.expandedFolders.insert(folder)
+                } else {
+                    workspace.expandedFolders.remove(folder)
+                }
+            }
+        )
+    }
+
+    private func toggle(_ folder: URL) {
+        withAnimation { expansion(folder).wrappedValue.toggle() }
+    }
+
+    /// 폴더 행을 누르면 펼치거나 접고(선택은 바꾸지 않는다), 파일 선택만 탐색으로 연결한다.
     private var selection: Binding<URL?> {
         Binding(
             get: { workspace.selection },
             set: { url in
-                guard let url, !url.hasDirectoryPath else { return }
-                workspace.navigate(to: url)
+                guard let url else { return }
+                if url.hasDirectoryPath {
+                    toggle(url)
+                } else {
+                    workspace.navigate(to: url)
+                }
             }
         )
     }
@@ -188,6 +210,11 @@ struct SidebarView: View {
         .foregroundStyle(kind.isViewable || node.isDirectory ? LeafColor.fg : LeafColor.muted)
         .listRowBackground(node.url == context.selection || node.url == dropTarget ? LeafColor.accentSoft : Color.clear)
         .tag(node.url)
+        // VoiceOver: 폴더 행은 펼침 상태를 알려 주는 버튼이다.
+        .modifier(FolderAccessibility(
+            isExpanded: node.isDirectory ? workspace.expandedFolders.contains(node.url) : nil,
+            toggle: { toggle(node.url) }
+        ))
         // 행을 끌어 폴더 행이나 볼트 이름에 놓으면 옮긴다 (iPad, iPhone은 길게 눌러 끌기).
         .draggable(node.url)
         .modifier(MoveDropTarget(folder: node.isDirectory ? node.url : nil, dropTarget: $dropTarget))
@@ -260,6 +287,46 @@ struct SidebarView: View {
             from = range.upperBound
         }
         return attributed
+    }
+}
+
+/// 볼트 트리. 펼침 상태를 밖에서 쥐려고 OutlineGroup 대신 DisclosureGroup을 재귀로 쓴다.
+/// 접힌 폴더의 하위 행은 만들지 않는다.
+private struct TreeRows<Row: View>: View {
+    let nodes: [FileNode]
+    let isExpanded: (URL) -> Binding<Bool>
+    let row: (FileNode) -> Row
+
+    var body: some View {
+        ForEach(nodes) { node in
+            if node.isDirectory {
+                DisclosureGroup(isExpanded: isExpanded(node.url)) {
+                    TreeRows(nodes: node.children ?? [], isExpanded: isExpanded, row: row)
+                } label: {
+                    row(node)
+                }
+            } else {
+                row(node)
+            }
+        }
+    }
+}
+
+/// 폴더 행에 버튼 특성, 펼침 상태, 누르기 동작을 준다. `isExpanded`가 nil이면(파일 행) 그대로 둔다.
+private struct FolderAccessibility: ViewModifier {
+    let isExpanded: Bool?
+    let toggle: () -> Void
+
+    func body(content: Content) -> some View {
+        if let isExpanded {
+            content
+                .accessibilityElement(children: .combine)
+                .accessibilityAddTraits(.isButton)
+                .accessibilityValue(isExpanded ? "펼쳐짐" : "접힘")
+                .accessibilityAction { toggle() }
+        } else {
+            content
+        }
     }
 }
 
